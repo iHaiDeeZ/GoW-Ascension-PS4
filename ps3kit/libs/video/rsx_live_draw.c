@@ -4032,6 +4032,93 @@ static int ld_rec_submitted(u64 v)
     return ld_rec_check();
 }
 
+/* LD_GPU_TIME (on in the PS4 build; =1 elsewhere, =0 off): the performance overlay's GPU figure from timestamps the
+ * GPU writes around every command list the renderer submits. The Windows build reads the system's GPU-engine counter
+ * (PDH) instead, which the PS4 does not have: its overlay showed "GPU --". A pair a list: one timestamp at its first
+ * command (after each Reset), one at its last (before Close), resolved into a readback buffer by the list itself and
+ * read once its fence has passed (never waited for). The busy time is the sum of the lists' spans: a queue runs its
+ * lists one after another, so they do not overlap. The parked lists LD_FLOOR_DEFER runs ahead of a flush's own list
+ * are not counted (pipelines still being built). LD_GPU_TIME=2: this figure even where the system's counter works
+ * (to compare the two). */
+#define LD_GT_PAIRS 256u
+static struct {
+    ID3D12QueryHeap* heap; ID3D12Resource* rb; const u64* mapped; double us_per_tick;
+    int state;                 /* 0 not tried, 1 on, -1 off */
+    int force;                 /* LD_GPU_TIME=2 */
+    u32 head, tail;            /* pairs [tail, head) closed and in flight; head is the open list's */
+    int open;                  /* the open list has its first timestamp */
+    u64 fence[LD_GT_PAIRS];    /* the fence value the closing flush signals */
+    double busy_us;            /* read since the overlay last took it */
+} s_gt;
+static int ld_gt_on(void)
+{
+    if (s_gt.state) return s_gt.state > 0;
+    s_gt.state = -1;
+    const char* e = getenv("LD_GPU_TIME");
+#if defined(PS3RECOMP_VKD3D)
+    if (e && e[0] == '0') return 0;
+#else
+    if (!(e && (e[0] == '1' || e[0] == '2'))) return 0;
+#endif
+    s_gt.force = e && e[0] == '2';
+    if (!g.dev || !g.queue) return 0;
+    UINT64 freq = 0;
+    if (FAILED(g.queue->lpVtbl->GetTimestampFrequency(g.queue, &freq)) || !freq) return 0;
+    D3D12_QUERY_HEAP_DESC qd; memset(&qd, 0, sizeof qd);
+    qd.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP; qd.Count = 2u * LD_GT_PAIRS;
+    D3D12_HEAP_PROPERTIES hp; memset(&hp, 0, sizeof hp); hp.Type = D3D12_HEAP_TYPE_READBACK;
+    D3D12_RESOURCE_DESC rd; memset(&rd, 0, sizeof rd);
+    rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; rd.Width = 2ull * LD_GT_PAIRS * 8u; rd.Height = 1; rd.DepthOrArraySize = 1;
+    rd.MipLevels = 1; rd.SampleDesc.Count = 1; rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    void* m = NULL;
+    if (FAILED(g.dev->lpVtbl->CreateQueryHeap(g.dev, &qd, &IID_ID3D12QueryHeap, (void**)&s_gt.heap)) ||
+        FAILED(g.dev->lpVtbl->CreateCommittedResource(g.dev, &hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                      NULL, &IID_ID3D12Resource, (void**)&s_gt.rb)) ||
+        FAILED(s_gt.rb->lpVtbl->Map(s_gt.rb, 0, NULL, &m)) || !m) {
+        fprintf(stderr, "[gpu-time] no timestamp heap: the overlay's GPU figure stays --\n");
+        return 0;
+    }
+    s_gt.mapped = (const u64*)m;   /* a readback buffer may stay mapped; read only what a passed fence covers */
+    s_gt.us_per_tick = 1e6 / (double)freq;
+    s_gt.state = 1;
+    fprintf(stderr, "[gpu-time] the overlay's GPU figure from timestamps around each command list (%.3f us a tick; "
+                    "LD_GPU_TIME=0: off)\n", s_gt.us_per_tick);
+    return 1;
+}
+/* The open list's first timestamp: after each Reset. */
+static void ld_gt_begin(void)
+{
+    if (!ld_gt_on() || s_gt.open || s_gt.head - s_gt.tail >= LD_GT_PAIRS) return;   /* ring full: untimed */
+    const u32 p = s_gt.head % LD_GT_PAIRS;
+    s_gt.fence[p] = 0;
+    g.list->lpVtbl->EndQuery(g.list, s_gt.heap, D3D12_QUERY_TYPE_TIMESTAMP, 2u * p);
+    s_gt.open = 1;
+}
+/* Before the list's Close: its last timestamp and the pair's resolve; v = the value the flush will signal. */
+static void ld_gt_end(u64 v)
+{
+    if (s_gt.state <= 0 || !s_gt.open) return;
+    const u32 p = s_gt.head % LD_GT_PAIRS;
+    g.list->lpVtbl->EndQuery(g.list, s_gt.heap, D3D12_QUERY_TYPE_TIMESTAMP, 2u * p + 1u);
+    g.list->lpVtbl->ResolveQueryData(g.list, s_gt.heap, D3D12_QUERY_TYPE_TIMESTAMP, 2u * p, 2u, s_gt.rb, (u64)p * 16u);
+    s_gt.fence[p] = v;
+    s_gt.head++;
+    s_gt.open = 0;
+}
+/* The pairs whose fence has passed, oldest first, into busy_us. */
+static void ld_gt_collect(void)
+{
+    if (s_gt.state <= 0 || s_gt.tail == s_gt.head) return;
+    const u64 done = g.fence->lpVtbl->GetCompletedValue(g.fence);
+    while (s_gt.tail != s_gt.head) {
+        const u32 p = s_gt.tail % LD_GT_PAIRS;
+        if (!s_gt.fence[p] || s_gt.fence[p] > done) break;
+        const u64 t0 = s_gt.mapped[2u * p], t1 = s_gt.mapped[2u * p + 1u];
+        if (t1 > t0 && t1 - t0 < (u64)(1e6 / s_gt.us_per_tick)) s_gt.busy_us += (double)(t1 - t0) * s_gt.us_per_tick;
+        s_gt.tail++;
+    }
+}
+
 static void ld_flush(ld_flush_reason reason)
 {
     ld_vx_join();   /* LD_VTX_ASYNC: the list reads the converted vertices */
@@ -4061,6 +4148,7 @@ static void ld_flush(ld_flush_reason reason)
      * the lists go to the GPU in recording order, so it sees exactly the
      * command stream it would have seen had every pipeline been ready. */
     const u32 n_dd = v_rec ? 0u : ld_fd_resolve(reason);
+    if (!v_rec) ld_gt_end(g.fence_value + 1u);   /* LD_GPU_TIME */
     const HRESULT close_hr = v_rec ? S_OK : LD_CL0(Close);
     if (FAILED(close_hr)) {
         fprintf(stderr,
@@ -4124,7 +4212,7 @@ static void ld_flush(ld_flush_reason reason)
         g.upload_mapped = s_async_upload_mapped[next];
         ld_drain_info_queue("flush");
         g.alloc->lpVtbl->Reset(g.alloc);
-        LD_CL(Reset, g.alloc, NULL); ld_rec_list_reset();
+        LD_CL(Reset, g.alloc, NULL); ld_rec_list_reset(); ld_gt_begin();
         g.upload_used = 0;
         return;
     }
@@ -4173,7 +4261,7 @@ static void ld_flush(ld_flush_reason reason)
     if (s_async_present) { ld_wb_write_pair(0); ld_wb_write_pair(1); ld_async_release(0); ld_async_release(1); }
     ld_oc_sync_reset();   /* OCCL=2: so are both pairs' early-submit allocators (re-review R4) */
     g.alloc->lpVtbl->Reset(g.alloc);
-    LD_CL(Reset, g.alloc, NULL); ld_rec_list_reset();
+    LD_CL(Reset, g.alloc, NULL); ld_rec_list_reset(); ld_gt_begin();
     g.upload_used = 0;
 #if defined(YZ_PERF_PROFILE)
     const u64 flush_ticks = (u64)(ld_profile_qpc() - flush_begin);
@@ -23480,6 +23568,7 @@ static int ld_flush_async(void)
     s_oc_alloc[pr][s_oc_alloc_used[pr]] = a;
     ld_vx_join();
     ld_oc_flush_hook(0);   /* the open query part ends, the list's queries are resolved into the readback */
+    ld_gt_end(g.fence_value + 1u);   /* LD_GPU_TIME */
     const HRESULT hr = LD_CL0(Close);
     if (FAILED(hr)) {
         fprintf(stderr, "[d3d-fail] OCCL early submit: command-list Close hr=0x%08lX frame=%u\n", (unsigned long)hr, g_ld_frames);
@@ -23494,7 +23583,7 @@ static int ld_flush_async(void)
     s_oc.defer_fence = v;
     s_oc_alloc_used[pr]++;
     g.alloc = a;
-    LD_CL(Reset, g.alloc, NULL); ld_rec_list_reset();
+    LD_CL(Reset, g.alloc, NULL); ld_rec_list_reset(); ld_gt_begin();
     s_oc.a_aflush++;
     return 1;
 }
@@ -29604,6 +29693,12 @@ static void ld_perf_overlay(ID3D12Resource* bb)
                             (((ULONGLONG)u.dwHighDateTime << 32) | u.dwLowDateTime);
         cpu = (double)(c - last_cpu) / (dt * 1e7 * cores) * 100.0;   /* 100 ns units */
         last_cpu = c;
+        if ((!pdh_state || s_gt.force) && s_gt.state > 0) {   /* LD_GPU_TIME: no system GPU counter (the PS4) */
+            ld_gt_collect();
+            gpu = s_gt.busy_us / (dt * 1e6) * 100.0;
+            if (gpu > 100.0) gpu = 100.0;
+            s_gt.busy_us = 0.0;
+        }
         const long long sb = g_perf_spu_busy_us, rb = g_perf_rsx_us, hb = g_perf_hold_us;
         const long slots = g_perf_spu_slots > 0 ? g_perf_spu_slots : 1;
         spu_pct = (double)(sb - last_spu) / (dt * 1e6 * (double)slots) * 100.0;
