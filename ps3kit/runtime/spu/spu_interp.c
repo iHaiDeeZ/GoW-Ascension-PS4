@@ -486,6 +486,65 @@ void spu_trace_dump(uint32_t at) {
     }
 }
 
+/* How much SPU code runs in this interpreter rather than lifted (spu_interp_report): the instructions and
+ * runs in all, and per entry (image, start address) in a small table, so the status line can name the code
+ * worth lifting next. One atomic add per run, none per instruction. */
+#define SPU_ISTAT_N 128
+static struct { volatile uint64_t key; volatile uint64_t steps, runs; } s_istat[SPU_ISTAT_N];
+static volatile uint64_t s_istat_steps, s_istat_runs, s_istat_lost;
+static void spu_interp_note(const spu_context* ctx, uint32_t start_lsa, uint64_t steps)
+{
+    __atomic_add_fetch(&s_istat_steps, steps, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&s_istat_runs, 1, __ATOMIC_RELAXED);
+    const uint64_t key = ((uint64_t)(uint32_t)(ctx->image_id + 1) << 32) | (start_lsa & 0x3FFFCu) | 1u;
+    uint32_t h = (uint32_t)((key * 0x9E3779B97F4A7C15ull) >> 57);   /* 0..127 */
+    for (int k = 0; k < 8; k++, h = (h + 1) & (SPU_ISTAT_N - 1)) {
+        uint64_t cur = __atomic_load_n(&s_istat[h].key, __ATOMIC_ACQUIRE);
+        if (cur == 0) {
+            uint64_t zero = 0;
+            if (__atomic_compare_exchange_n(&s_istat[h].key, &zero, key, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                cur = key;
+            else
+                cur = zero;
+        }
+        if (cur == key) {
+            __atomic_add_fetch(&s_istat[h].steps, steps, __ATOMIC_RELAXED);
+            __atomic_add_fetch(&s_istat[h].runs, 1, __ATOMIC_RELAXED);
+            return;
+        }
+    }
+    __atomic_add_fetch(&s_istat_lost, steps, __ATOMIC_RELAXED);
+}
+
+/* "N k instructions in M runs since the last call; top: image:address N k (runs), ..." (image -1: none);
+ * one caller (the app's status line). */
+void spu_interp_report(char* out, size_t size, int top)
+{
+    static uint64_t last_steps, last_runs, last[SPU_ISTAT_N];
+    if (!out || !size) return;
+    const uint64_t steps = __atomic_load_n(&s_istat_steps, __ATOMIC_RELAXED);
+    const uint64_t runs = __atomic_load_n(&s_istat_runs, __ATOMIC_RELAXED);
+    int n = snprintf(out, size, "SPU interpreter: %llu k instructions in %llu runs",
+                     (unsigned long long)((steps - last_steps) / 1000), (unsigned long long)(runs - last_runs));
+    last_steps = steps; last_runs = runs;
+    uint64_t d[SPU_ISTAT_N];
+    for (int i = 0; i < SPU_ISTAT_N; i++) {
+        const uint64_t now = __atomic_load_n(&s_istat[i].steps, __ATOMIC_RELAXED);
+        d[i] = now - last[i];
+        last[i] = now;
+    }
+    for (int t = 0; t < top && n > 0 && (size_t)n < size; t++) {
+        int best = -1;
+        for (int i = 0; i < SPU_ISTAT_N; i++)
+            if (d[i] && (best < 0 || d[i] > d[best])) best = i;
+        if (best < 0) break;
+        const uint64_t key = __atomic_load_n(&s_istat[best].key, __ATOMIC_RELAXED);
+        n += snprintf(out + n, size - (size_t)n, "%s img %d @%05X %llu k", t ? "," : "; top:",
+                      (int)(key >> 32) - 1, (unsigned)(key & 0x3FFFCu), (unsigned long long)(d[best] / 1000));
+        d[best] = 0;
+    }
+}
+
 uint32_t spu_interp_run(spu_context* ctx, uint32_t start_lsa) {
     return spu_interp_run_until(ctx, start_lsa, 0);
 }
@@ -543,7 +602,7 @@ uint32_t spu_interp_run_until(spu_context* ctx, uint32_t start_lsa, uint32_t sto
         const int probe_now = s_probe_every == 1 || ctx->pc != probe_prev + 4u || (steps % (uint64_t)s_probe_every) == 0;
         probe_prev = ctx->pc;
         if (ctx->image_id >= 0 && ((stop_lsa && ctx->pc == stop_lsa) || (steps && g_spu_interp_stop2 && ctx->pc == g_spu_interp_stop2) ||
-                                   (probe_now && spu_lifted_probe(ctx, ctx->pc)))) { g_spu_interp_steps = steps; g_spu_interp_last_pc = ctx->pc; return ctx->pc; }  /* rejoin fast path */
+                                   (probe_now && spu_lifted_probe(ctx, ctx->pc)))) { g_spu_interp_steps = steps; g_spu_interp_last_pc = ctx->pc; spu_interp_note(ctx, start_lsa, steps); return ctx->pc; }  /* rejoin fast path */
         g_spu_interp_last_pc = ctx->pc;
         /* Both watches are off unless asked for; this runs per instruction. */
         { static int s_pw = -1;
@@ -597,7 +656,7 @@ uint32_t spu_interp_run_until(spu_context* ctx, uint32_t start_lsa, uint32_t sto
                   for (int k = 0; k < 8; k++) fprintf(stderr, " %08X", ctx->gpr[r + k]._u32[0]);
                   fprintf(stderr, "\n");
               } }
-            fflush(stderr); _tr--; g_spu_interp_steps=steps; return 0x2000u;
+            fflush(stderr); _tr--; g_spu_interp_steps=steps; spu_interp_note(ctx, start_lsa, steps); return 0x2000u;
         }
         if (spu_step(ctx)) {
             /* stop 0x110 = SYS_SPU_THREAD_STOP_RECEIVE_EVENT. The worker writes
@@ -620,6 +679,7 @@ uint32_t spu_interp_run_until(spu_context* ctx, uint32_t start_lsa, uint32_t sto
                 continue;
             }
             g_spu_interp_steps = steps;
+            spu_interp_note(ctx, start_lsa, steps);
             if (_tr>0) { fprintf(stderr,"[spu-trace] halt stop=0x%X pc=0x%05X after %llu steps; last %d PCs:",
                     ctx->stop_code, ctx->pc, (unsigned long long)steps, rn);
                 for(int k=rn;k>0;k--) fprintf(stderr," %05X", ring[(rc-k)&63]);

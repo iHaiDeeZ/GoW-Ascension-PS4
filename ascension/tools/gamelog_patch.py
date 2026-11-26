@@ -11,11 +11,13 @@ Idempotent; run it again after a relift.
 """
 import glob
 import os
+import re
 import sys
 
 FN = "func_001B16E4"
 DECL = 'extern "C" void ppu_game_log(ppu_context* ctx);   /* tools/gamelog_patch.py */'
 SITE = "        vm_write64(ctx->gpr[3] + 0x68, ctx->gpr[10]);"
+SITE_RE = r"vm_write64\((?:ctx->gpr\[3\]|r3_) \+ 0x68, (?:ctx->gpr\[10\]|r10_)\);"
 STMT = "        ppu_game_log(ctx);   /* PS3_GAME_LOG */"
 
 
@@ -36,10 +38,15 @@ def main():
             end = text.find(nl + "}" + nl, i)
             if end < 0:
                 sys.exit("%s: the end of %s was not found" % (path, FN))
-            s = text.find(SITE + nl, i, end)
+            # the store, in the classic lift's spelling or the register-cached one's (src/recomp-lean: r29_ for
+            # ctx->gpr[29], perhaps after a lazy load of the register on the same line); the hook reads the GPRs
+            # from ctx, which that lift writes through
+            m = re.compile(r"^[^\n]*%s[^\n]*$" % SITE_RE, re.M).search(text, i, end)
+            s = m.start() if m else -1
+            SITE_LINE = m.group(0) if m else SITE
             if s < 0:
                 sys.exit("%s: the r10 spill is not where it was in %s" % (path, FN))
-            j = s + len(SITE) + len(nl)
+            j = s + len(SITE_LINE) + len(nl)
             if text[j:j + len(STMT) + len(nl)] == STMT + nl:
                 print("%s: already hooked" % path)
                 continue

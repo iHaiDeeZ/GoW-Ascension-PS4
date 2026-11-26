@@ -10,11 +10,13 @@ returns at once and nothing changes. Idempotent; run it again after a relift.
 """
 import glob
 import os
+import re
 import sys
 
 FN = "func_00366C24"
 DECL = 'extern "C" void ppu_texstream_budget(ppu_context* ctx);   /* tools/texstream_patch.py */'
 SITE = "        vm_write16(ctx->gpr[29] + 0x20, ctx->gpr[3]);"
+SITE_RE = r"vm_write16\((?:ctx->gpr\[29\]|r29_) \+ 0x20, (?:ctx->gpr\[3\]|r3_)\);"
 STMT = "        ppu_texstream_budget(ctx);   /* TEX_STREAM_BUDGET */"
 
 
@@ -33,10 +35,15 @@ def main():
             k = text.find("\n")
             nl = "\r\n" if k > 0 and text[k - 1] == "\r" else "\n"
             end = text.find(nl + "}" + nl, i)
-            s = text.find(SITE + nl, i, end)
+            # the store, in the classic lift's spelling or the register-cached one's (src/recomp-lean: r29_ for
+            # ctx->gpr[29], perhaps after a lazy load of the register on the same line); the hook reads the GPRs
+            # from ctx, which that lift writes through
+            m = re.compile(r"^[^\n]*%s[^\n]*$" % SITE_RE, re.M).search(text, i, end)
+            s = m.start() if m else -1
+            SITE_LINE = m.group(0) if m else SITE
             if s < 0:
                 sys.exit("%s: the +0x20 store is not where it was in %s" % (path, FN))
-            j = s + len(SITE) + len(nl)
+            j = s + len(SITE_LINE) + len(nl)
             if text[j:j + len(STMT) + len(nl)] == STMT + nl:
                 print("%s: already hooked" % path)
                 continue

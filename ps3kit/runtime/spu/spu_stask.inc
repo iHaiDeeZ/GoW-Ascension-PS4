@@ -329,7 +329,55 @@ void st_srw_acquire(SRWLOCK* l)
     __atomic_add_fetch(&s_st_api_wait_us, (long long)(ps3_qpc_us() - t0), __ATOMIC_RELAXED);
 }
 #else
-static uint64_t st_fingerprint(const uint8_t* image, uint32_t size) { return spu_workload_fingerprint(image, size); }
+/* POSIX hosts (the PS4): the fingerprint cache alone (ST_FPC, default on; ST_FPC=0: every dispatch hashes the
+ * whole task image again). On the PS4's Jaguar the byte-at-a-time FNV-1a of a task image is ~5 cycles a byte,
+ * ~0.25 ms for a 64 KB image on every SPURS task dispatch (tens a frame in a cinematic); a hit is a memcmp
+ * with the copy taken when the hash was made (equal bytes = equal hash, so a changed image is hashed again). */
+#define STF_N 64
+#define STF_MAX_BYTES (48u << 20)
+typedef struct { const uint8_t* img; uint32_t size; uint64_t fp; uint8_t* copy; } stf_ent;
+static stf_ent s_stf[STF_N];
+static long s_stf_n;
+static size_t s_stf_bytes;
+static SRWLOCK s_stf_lock = SRWLOCK_INIT;
+static int s_st_fpc_px = -1;
+static uint64_t st_fingerprint(const uint8_t* image, uint32_t size)
+{
+    if (__builtin_expect(s_st_fpc_px < 0, 0)) {
+        const char* e = getenv("ST_FPC");
+        s_st_fpc_px = !(e && *e == '0');
+        fprintf(stderr, "[st] SPURS task image fingerprint cache %s (ST_FPC)\n", s_st_fpc_px ? "on" : "off");
+    }
+    if (!s_st_fpc_px) return spu_workload_fingerprint(image, size);
+    uint64_t fp = 0; int hit = 0;
+    AcquireSRWLockShared(&s_stf_lock);
+    for (long i = 0; i < s_stf_n; i++) {
+        const stf_ent* e = &s_stf[i];
+        if (e->img == image && e->size == size) {
+            if (memcmp(e->copy, image, size) == 0) { fp = e->fp; hit = 1; }
+            break;
+        }
+    }
+    ReleaseSRWLockShared(&s_stf_lock);
+    if (hit) return fp;
+    /* the copy BEFORE the hash: a store landing in between makes the next lookup differ and hash again */
+    uint8_t* copy = (uint8_t*)malloc(size);
+    if (copy) memcpy(copy, image, size);
+    const uint64_t full = spu_workload_fingerprint(copy ? copy : image, size);
+    if (!copy) return full;
+    AcquireSRWLockExclusive(&s_stf_lock);
+    long i = 0;
+    for (; i < s_stf_n; i++) if (s_stf[i].img == image && s_stf[i].size == size) break;
+    if (i < s_stf_n) {                          /* changed image: replace its entry */
+        free(s_stf[i].copy); s_stf[i].copy = copy; s_stf[i].fp = full; copy = NULL;
+    } else if (s_stf_n < STF_N && s_stf_bytes + size <= STF_MAX_BYTES) {
+        s_stf[i].img = image; s_stf[i].size = size; s_stf[i].fp = full; s_stf[i].copy = copy; copy = NULL;
+        s_stf_bytes += size; s_stf_n++;
+    }
+    ReleaseSRWLockExclusive(&s_stf_lock);
+    free(copy);
+    return full;
+}
 static int st_pool_dispatch(spu_async_job* j) { (void)j; return 0; }
 static inline void st_disp_note(unsigned long long t0) { (void)t0; }
 static inline unsigned long long st_disp_t0(void) { return 0; }

@@ -159,9 +159,20 @@ __attribute__((constructor(200))) void gowa_early() {
     set_default("SPURS_KERNEL_SPIN", "0");
     ps4_kit_set_new_thread_priority(700);
 
-    // The kit's hot-spot profiler (profile.log every 10 s), for a slow spot: GOWA_PROFILER=1 in env.txt.
+    // New pipelines. The renderer's "floor zero" holds a frame until every pipeline its draws need is built, so no
+    // frame is shown with a draw missing. A pipeline is built on the PS4 by RADV on a Jaguar core that the SPU
+    // workers share: v00.06's menu held frames 1-6 s at a time (frame 1131: 6.4 s for 23 pipelines). Off here: a
+    // draw whose pipeline is still building is left out of the frame, and after LD_PSO_MAX_SKIP_MS (250) the frame
+    // waits for it, up to LD_PSO_FORCE_MS (100) a frame - a few frames with a missing draw the first time a
+    // console sees it (the GPU driver's cache keeps them for the next run), never a stall of seconds.
+    // LD_FLOOR_ZERO=1 in env.txt: the hold again.
+    set_default("LD_FLOOR_ZERO", "0");
+
+    // The kit's hot-spot profiler: every 10 s profile.log names the functions the threads spend their time in
+    // (lifted PPU and SPU functions by guest address, the runtime's own): the list of code worth making native.
+    // On by default for now (~50 samples a second a thread); GOWA_PROFILER=0 in env.txt: off.
     const char* prof = getenv("GOWA_PROFILER");
-    if (prof && prof[0] == '1') ps4_hot_profiler_set_enabled(1);
+    if (!(prof && prof[0] == '0')) ps4_hot_profiler_set_enabled(1);
 }
 
 // Memory, for the status line: the largest free block of direct memory, the free flexible memory.
@@ -170,6 +181,8 @@ extern "C" int32_t sceKernelAvailableDirectMemorySize(off_t start, off_t end, si
                                                       size_t* size_out);
 extern "C" size_t sceKernelGetDirectMemorySize(void);
 extern "C" uint64_t ps4_vm_committed_bytes(void);  // ps3kit runtime/platform/ps4_vm.c: the guest's backed memory
+// ps3kit runtime/spu/spu_interp.c: the SPU code run by the interpreter since the last call (none lifted for it)
+extern "C" void spu_interp_report(char* out, size_t size, int top);
 
 // Every GOWA_STATUS_SECONDS (10; 0: never) a line with memory (direct, flexible, the heap, the guest's), the
 // host stacks, the shaders' sources and the frames shown; the heap's empty overflow heaps go back meanwhile.
@@ -195,9 +208,9 @@ void* status_thread(void*) {
         char line[640];
         int n = snprintf(line, sizeof line,
                          "[ps4] status: memory: direct largest free %zu MiB, flexible free %zu MiB, guest %llu MiB, "
-                         "%s; stacks %u (%u growth faults, %llu MiB)",
+                         "%s; stacks %u (%u live, %u starts waited for one; %u growth faults, %llu MiB)",
                          direct >> 20, flexible >> 20, (unsigned long long)(ps4_vm_committed_bytes() >> 20), heap,
-                         s.stacks, s.faults, (unsigned long long)(s.backed_bytes >> 20));
+                         s.stacks, s.in_use, s.waits, s.faults, (unsigned long long)(s.backed_bytes >> 20));
 #if defined(PS3RECOMP_VKD3D)
         ps4_d3dcompile_stats_t c;
         ps4_d3dcompile_stats(&c);
@@ -215,6 +228,9 @@ void* status_thread(void*) {
         char cores[560];
         ps4_guard_report(cores, sizeof cores, 10);
         if (cores[0]) printf("[ps4] status: %s\n", cores);
+        char interp[400];
+        spu_interp_report(interp, sizeof interp, 6);
+        printf("[ps4] status: %s\n", interp);
     }
     return nullptr;
 }
