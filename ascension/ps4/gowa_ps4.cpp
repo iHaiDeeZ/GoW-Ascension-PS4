@@ -169,15 +169,13 @@ __attribute__((constructor(200))) void gowa_early() {
     //   SetThreadPriority levels now map to PS4 priorities around it (ps3kit win32_compat.c, PS3_PS4_PRIO=0: off).
     set_default("SPURS_KERNEL_SPIN", "0");
     ps4_kit_set_new_thread_priority(700);
-    //   ZP_THREADS / ZP_PRIO (v00.13): the SPU work's pool had 4 threads (its rule for 5-7 cores) at the default
-    //     priority, and they were full with ~2 lanes of work waiting (v00.11: SPURS "filled-not-started" 9.4 s per
-    //     5 s) while the cores' sum came to ~5 of the 7 (workers 4 x 97%, PPU main 47%, walker 36%, sound/fios
-    //     ~25%). Six threads, one per SPU lane, at 730 (THREAD_PRIORITY_BELOW_NORMAL): below the PPU main thread,
-    //     the walker and the game's other threads at 700 and the audio mixer at 400, so those take a core from a
-    //     worker the moment they need one, and the workers fill the cores they leave. ZP_THREADS=4 ZP_PRIO=99 in
-    //     env.txt: as before.
-    set_default("ZP_THREADS", "6");
-    set_default("ZP_PRIO", "-1");
+    //   The SPU work's pool stays at the runtime's layout: 4 threads (its rule for 5-7 cores) at the priority
+    //     their placement gives (700; worker 0 640). v00.13 ran 6 at 730, below the game's threads, so that those
+    //     would take a core back when they needed one and the workers fill the rest: it hung at the opening
+    //     cinematic. Several game threads busy-wait for SPU results instead of sleeping (the PPU main thread,
+    //     brbDriver and two SPU taskset tasks each held a core, ~1 s of CPU a second), so at 700 they kept every
+    //     core, three workers got no CPU at all (the guard's 100 ms raises were too little) and the work they waited
+    //     for never finished. ZP_THREADS / ZP_PRIO in env.txt still set them (a test).
 
     // New pipelines: the renderer's "floor zero" (its default) holds a frame until every pipeline its draws need is
     // built. v00.07/v00.08 turned it off (LD_FLOOR_ZERO=0: a draw whose pipeline was building was left out) and the
