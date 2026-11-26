@@ -561,7 +561,7 @@ endif()
 # ---------------------------------------------------------------------------
 if(GOWA_PS4)
     target_sources(${PROJECT_NAME} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/ps4/gowa_ps4.cpp")
-    target_include_directories(${PROJECT_NAME} PRIVATE "${PS4_KIT_DIR}/runtime")
+    target_include_directories(${PROJECT_NAME} PRIVATE "${PS4_KIT_DIR}/runtime" "${PS4_KIT_DIR}/gpu")
     target_link_libraries(${PROJECT_NAME} PRIVATE -lScePad -lSceUserService -lSceAudioOut)
     # The live renderer's D3D12: vkd3d on RADV, DXGI on VideoOut (ps4-kit gpu/ps4_d3d12.c)
     if(PS3RECOMP_VKD3D)

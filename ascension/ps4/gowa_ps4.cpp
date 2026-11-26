@@ -11,8 +11,12 @@
 //   /data/GOWA/logs/gowa.log     this run's log (gowa.prev.log: the run before)
 //   /data/GOWA/env.txt           optional NAME=value lines, set before the defaults (a test switch
 //                                without a rebuild)
+//   /data/GOWA/d3dcompile        the renderer's shaders as Microsoft's compiler made them (ps4-kit
+//                                gpu/ps4_d3dcompile.c), /app0/shaders/d3dcompile.pack: the package's
+//   /data/GOWA/mesacache         the GPU driver's compiled shaders
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -22,6 +26,9 @@
 
 #include "ps4_kit.h"
 #include "ps4_kit_diag.h"
+#if defined(PS3RECOMP_VKD3D)
+#include "ps4_d3d12.h"
+#endif
 
 // The kit's crash log, boot trace and hang reports go to the app's own folder.
 PS4_DIAG_DATA_DIR("/data/GOWA");
@@ -122,6 +129,45 @@ __attribute__((constructor(200))) void gowa_early() {
     // Its decoded-texture cache is sized for a PC's graphics card (1024 MB); here it shares the ~4.5 GiB
     // of direct memory with the guest's memory, the heap and the renderer's 450 MB of upload buffers.
     set_default("LD_TEX_CACHE_MB", "512");
+
+#if defined(PS3RECOMP_VKD3D)
+    // Shaders. The renderer writes HLSL and compiles it with D3DCompile; vkd3d's HLSL compiler refused
+    // its first compute shader (v00.03: GetDimensions on a RWTexture2D) and takes seconds a shader on the
+    // Jaguar. The kit's D3DCompile takes Microsoft's compiler's bytecode instead: the package's pack, this
+    // console's cache, or a helper on the PC (ps4-kit scripts/d3dcompile-helper.py serve <console>) that
+    // the app waits for (10 s) at the first shader neither has. The GPU driver's own compiles of them
+    // (DXBC -> SPIR-V -> GCN) go into Mesa's disk cache: once a console, not once a run.
+    make_dir("/data/GOWA/mesacache");
+    set_default("MESA_SHADER_CACHE_DIR", "/data/GOWA/mesacache");
+    ps4_d3dcompile_setup("/data/GOWA/d3dcompile", "/app0/shaders/d3dcompile.pack", 9333);
+#endif
+}
+
+// Every GOWA_STATUS_SECONDS (30; 0: never) a line with the host stacks, the shaders' sources and the
+// frames shown.
+void* status_thread(void*) {
+    const char* e = getenv("GOWA_STATUS_SECONDS");
+    const int every = e && *e ? atoi(e) : 30;
+    if (every <= 0) return nullptr;
+    for (;;) {
+        sleep((unsigned)every);
+        ps4_kit_lazy_stack_stats_t s;
+        ps4_kit_lazy_stack_stats(&s);
+        printf("[ps4] status: stacks %u (%u growth faults, %llu MiB backed)", s.stacks, s.faults,
+               (unsigned long long)(s.backed_bytes >> 20));
+#if defined(PS3RECOMP_VKD3D)
+        ps4_d3dcompile_stats_t c;
+        ps4_d3dcompile_stats(&c);
+        ps4_d3d12_present_stats_t p;
+        ps4_d3d12_present_stats(&p);
+        printf("; shaders: pack %llu, cache %llu, helper %llu (%llu refused, %u connected), vkd3d %llu (%llu "
+               "failed); frames %llu shown, %llu dropped (%ux%u)",
+               c.pack, c.cache, c.helper, c.helper_failed, c.helpers, c.vkd3d, c.vkd3d_failed, p.presents,
+               p.dropped, p.back_width, p.back_height);
+#endif
+        printf("\n");
+    }
+    return nullptr;
 }
 
 }  // namespace
@@ -142,6 +188,9 @@ extern "C" const char* ps4_app_startup(void) {
         "/app0/game/PS3_GAME/USRDIR/EBOOT.ELF",
         "/data/GOWA/game/PS3_GAME/USRDIR/EBOOT.ELF",
     };
+    pthread_t status;
+    if (pthread_create(&status, nullptr, status_thread, nullptr) == 0) pthread_detach(status);
+
     for (const char* elf : kElfs) {
         if (exists(elf)) {
             printf("[ps4] booting %s\n", elf);
@@ -152,10 +201,3 @@ extern "C" const char* ps4_app_startup(void) {
     return nullptr;
 }
 
-// Lazily backed stacks so far, for the runtime's status lines.
-extern "C" void gowa_ps4_stack_note(void) {
-    ps4_kit_lazy_stack_stats_t s;
-    ps4_kit_lazy_stack_stats(&s);
-    printf("[ps4] stacks: %u reserved, %u growth faults, %llu MiB backed\n", s.stacks, s.faults,
-           (unsigned long long)(s.backed_bytes >> 20));
-}
