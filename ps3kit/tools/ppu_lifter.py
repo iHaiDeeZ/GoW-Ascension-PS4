@@ -533,6 +533,11 @@ void lv2_syscall(ppu_context* ctx);
  * mattered in a DLL. PPU_TLS_GUARDS: keep the guard. */
 #if defined(__cplusplus) && defined(__clang__) && defined(_MSC_VER) && !defined(PPU_TLS_GUARDS)
 extern "C" __attribute__((require_constant_initialization)) PPU_THREAD_LOCAL void (*g_trampoline_fn)(void*);
+#elif defined(__cplusplus)
+/* Elsewhere (GNU __thread: constant-initialized by definition, no guard) it is
+ * declared here too, so host code that includes only this header (a port's
+ * hooks) sees it. */
+extern "C" PPU_THREAD_LOCAL void (*g_trampoline_fn)(void*);
 #endif
 
 /* Function table (defined in the generated source, sentinel-terminated).

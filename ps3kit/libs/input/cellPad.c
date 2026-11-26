@@ -25,7 +25,20 @@
  * Backend selection
  * -----------------------------------------------------------------------*/
 
-#if defined(PS3RECOMP_PAD_USE_SDL2)
+/* PS4 (__ORBIS__): the DualShock 4 through libScePad, one port per signed-in
+ * user. PS3RECOMP_NO_SDL (a POSIX host without SDL2, the headless Linux test
+ * build): port 0 is a connected pad nobody touches. */
+#if defined(__ORBIS__)
+  #define PAD_BACKEND_SDL2  0
+  #define PAD_BACKEND_XINPUT 0
+  #define PAD_BACKEND_PS4   1
+  #define PAD_BACKEND_NULL  0
+#elif defined(PS3RECOMP_NO_SDL) && !defined(_WIN32)
+  #define PAD_BACKEND_SDL2  0
+  #define PAD_BACKEND_XINPUT 0
+  #define PAD_BACKEND_PS4   0
+  #define PAD_BACKEND_NULL  1
+#elif defined(PS3RECOMP_PAD_USE_SDL2)
   #define PAD_BACKEND_SDL2  1
   #define PAD_BACKEND_XINPUT 0
 #elif defined(_WIN32)
@@ -34,6 +47,17 @@
 #else
   #define PAD_BACKEND_SDL2  1
   #define PAD_BACKEND_XINPUT 0
+#endif
+#ifndef PAD_BACKEND_PS4
+  #define PAD_BACKEND_PS4   0
+#endif
+#ifndef PAD_BACKEND_NULL
+  #define PAD_BACKEND_NULL  0
+#endif
+
+#if PAD_BACKEND_PS4
+  #include <orbis/Pad.h>
+  #include <orbis/UserService.h>
 #endif
 
 #if PAD_BACKEND_XINPUT
@@ -755,6 +779,141 @@ static void pad_shutdown_backend(void)
 #endif /* PAD_BACKEND_SDL2 */
 
 /* ---------------------------------------------------------------------------
+ * PS4 backend: libScePad, host port i = the i-th signed-in user's pad
+ * -----------------------------------------------------------------------*/
+
+#if PAD_BACKEND_PS4
+
+static int s_ps4_pad_inited = 0;
+static int s_ps4_user[PAD_MAX_HOST_PORTS];
+static int s_ps4_handle[PAD_MAX_HOST_PORTS];
+static unsigned long long s_ps4_users_ms = 0;
+
+/* Users who sign in or out later are picked up every 2 s; a port whose user
+ * changed gets its pad reopened. */
+static void pad_ps4_refresh_users(void)
+{
+    OrbisUserServiceLoginUserIdList list;
+    memset(&list, 0, sizeof list);
+    int users[PAD_MAX_HOST_PORTS];
+    for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) users[i] = -1;
+    if (sceUserServiceGetLoginUserIdList(&list) == 0) {
+        int n = 0;
+        for (int k = 0; k < ORBIS_USER_SERVICE_MAX_LOGIN_USERS && n < PAD_MAX_HOST_PORTS; k++)
+            if (list.userId[k] != -1) users[n++] = list.userId[k];
+    }
+    for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) {
+        if (s_ps4_user[i] == users[i] && (s_ps4_handle[i] >= 0 || users[i] == -1)) continue;
+        if (s_ps4_handle[i] >= 0) scePadClose(s_ps4_handle[i]);
+        s_ps4_handle[i] = -1;
+        s_ps4_user[i] = users[i];
+        if (users[i] != -1) {
+            s_ps4_handle[i] = scePadOpen(users[i], ORBIS_PAD_PORT_TYPE_STANDARD, 0, NULL);
+            printf("[cellPad] PS4 user %08X -> port %d: %s (%08X)\n", (unsigned)users[i], i,
+                   s_ps4_handle[i] >= 0 ? "pad open" : "scePadOpen failed", (unsigned)s_ps4_handle[i]);
+        }
+    }
+}
+
+static unsigned long long pad_now_ms(void);
+
+static void pad_poll_ps4(void)
+{
+    const unsigned long long now = pad_now_ms();
+    if (!s_ps4_users_ms || now - s_ps4_users_ms >= 2000) {
+        s_ps4_users_ms = now;
+        pad_ps4_refresh_users();
+    }
+    for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) {
+        OrbisPadData d;
+        memset(&d, 0, sizeof d);
+        PadHostState* st = &s_host_state[i];
+        if (s_ps4_handle[i] < 0 || scePadReadState(s_ps4_handle[i], &d) != 0 || !d.connected) {
+            st->connected = 0;
+            continue;
+        }
+        const uint32_t b = d.buttons;
+        u16 btns = 0;
+        /* The touch pad click is SELECT (the DualShock 4 has no SELECT button);
+         * OPTIONS is START. */
+        if (b & ORBIS_PAD_BUTTON_TOUCH_PAD) btns |= CELL_PAD_CTRL_SELECT;
+        if (b & ORBIS_PAD_BUTTON_L3)        btns |= CELL_PAD_CTRL_L3;
+        if (b & ORBIS_PAD_BUTTON_R3)        btns |= CELL_PAD_CTRL_R3;
+        if (b & ORBIS_PAD_BUTTON_OPTIONS)   btns |= CELL_PAD_CTRL_START;
+        if (b & ORBIS_PAD_BUTTON_UP)        btns |= CELL_PAD_CTRL_UP;
+        if (b & ORBIS_PAD_BUTTON_RIGHT)     btns |= CELL_PAD_CTRL_RIGHT;
+        if (b & ORBIS_PAD_BUTTON_DOWN)      btns |= CELL_PAD_CTRL_DOWN;
+        if (b & ORBIS_PAD_BUTTON_LEFT)      btns |= CELL_PAD_CTRL_LEFT;
+        if (b & ORBIS_PAD_BUTTON_L2)        btns |= CELL_PAD_CTRL_L2;
+        if (b & ORBIS_PAD_BUTTON_R2)        btns |= CELL_PAD_CTRL_R2;
+        if (b & ORBIS_PAD_BUTTON_L1)        btns |= CELL_PAD_CTRL_L1;
+        if (b & ORBIS_PAD_BUTTON_R1)        btns |= CELL_PAD_CTRL_R1;
+        if (b & ORBIS_PAD_BUTTON_TRIANGLE)  btns |= CELL_PAD_CTRL_TRIANGLE;
+        if (b & ORBIS_PAD_BUTTON_CIRCLE)    btns |= CELL_PAD_CTRL_CIRCLE;
+        if (b & ORBIS_PAD_BUTTON_CROSS)     btns |= CELL_PAD_CTRL_CROSS;
+        if (b & ORBIS_PAD_BUTTON_SQUARE)    btns |= CELL_PAD_CTRL_SQUARE;
+        st->connected = 1;
+        st->buttons = btns;
+        /* Both pads report sticks as 0..255 with 128 at rest and y down. */
+        st->analog_lx = d.leftStick.x;
+        st->analog_ly = d.leftStick.y;
+        st->analog_rx = d.rightStick.x;
+        st->analog_ry = d.rightStick.y;
+        st->trigger_l2 = d.analogButtons.l2;
+        st->trigger_r2 = d.analogButtons.r2;
+        st->press_up       = (btns & CELL_PAD_CTRL_UP)       ? 255 : 0;
+        st->press_down     = (btns & CELL_PAD_CTRL_DOWN)     ? 255 : 0;
+        st->press_left     = (btns & CELL_PAD_CTRL_LEFT)     ? 255 : 0;
+        st->press_right    = (btns & CELL_PAD_CTRL_RIGHT)    ? 255 : 0;
+        st->press_triangle = (btns & CELL_PAD_CTRL_TRIANGLE) ? 255 : 0;
+        st->press_circle   = (btns & CELL_PAD_CTRL_CIRCLE)   ? 255 : 0;
+        st->press_cross    = (btns & CELL_PAD_CTRL_CROSS)    ? 255 : 0;
+        st->press_square   = (btns & CELL_PAD_CTRL_SQUARE)   ? 255 : 0;
+        st->press_l1       = (btns & CELL_PAD_CTRL_L1)       ? 255 : 0;
+        st->press_r1       = (btns & CELL_PAD_CTRL_R1)       ? 255 : 0;
+    }
+}
+
+static void pad_init_backend(void)
+{
+    if (!s_ps4_pad_inited) {
+        sceUserServiceInitialize(NULL);
+        const int r = scePadInit();
+        printf("[cellPad] PS4 backend: scePadInit %08X\n", (unsigned)r);
+        for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) { s_ps4_user[i] = -1; s_ps4_handle[i] = -1; }
+        s_ps4_pad_inited = 1;
+    }
+    s_ps4_users_ms = 0;
+}
+
+static void pad_shutdown_backend(void)
+{
+    for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) {
+        if (s_ps4_handle[i] >= 0) scePadClose(s_ps4_handle[i]);
+        s_ps4_handle[i] = -1;
+        s_ps4_user[i] = -1;
+    }
+}
+
+#endif /* PAD_BACKEND_PS4 */
+
+/* ---------------------------------------------------------------------------
+ * Null backend: port 0 connected, nothing pressed (headless test builds)
+ * -----------------------------------------------------------------------*/
+
+#if PAD_BACKEND_NULL
+static void pad_poll_null(void)
+{
+    memset(&s_host_state[0], 0, sizeof(s_host_state[0]));
+    s_host_state[0].connected = 1;
+    s_host_state[0].analog_lx = s_host_state[0].analog_ly = 128;
+    s_host_state[0].analog_rx = s_host_state[0].analog_ry = 128;
+}
+static void pad_init_backend(void) { printf("[cellPad] null backend: one idle pad on port 0\n"); }
+static void pad_shutdown_backend(void) {}
+#endif
+
+/* ---------------------------------------------------------------------------
  * Poll dispatcher
  * -----------------------------------------------------------------------*/
 
@@ -1113,6 +1272,10 @@ static void pad_poll_backend(void)
     pad_poll_xinput();
 #elif PAD_BACKEND_SDL2
     pad_poll_sdl2();
+#elif PAD_BACKEND_PS4
+    pad_poll_ps4();
+#elif PAD_BACKEND_NULL
+    pad_poll_null();
 #endif
 #ifdef _WIN32
     { static int merge = -1;
@@ -1886,6 +2049,16 @@ s32 cellPadSetActDirect(u32 port_no, CellPadActParam* param)
             (Uint16)(param->motor[CELL_PAD_ACTUATOR_PARAM_SMALL] * 257),
             200 /* duration ms: longer than the 80 ms keep-alive, so a held vibration does not stutter */
         );
+    }
+#endif
+
+#if PAD_BACKEND_PS4
+    if (port_no < PAD_MAX_HOST_PORTS && s_ps4_handle[port_no] >= 0) {
+        /* The DualShock 4 takes 0..255 per motor, held until the next call. */
+        OrbisPadVibeParam vibe;
+        vibe.lgMotor = (uint8_t)param->motor[CELL_PAD_ACTUATOR_PARAM_LARGE];
+        vibe.smMotor = param->motor[CELL_PAD_ACTUATOR_PARAM_SMALL] ? 255 : 0;
+        scePadSetVibration(s_ps4_handle[port_no], &vibe);
     }
 #endif
 

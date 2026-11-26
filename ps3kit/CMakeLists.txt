@@ -112,6 +112,14 @@ target_include_directories(ps3recomp_runtime PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
 )
 
+# Clang/GCC hosts: __declspec mapped for every file, the runtime's and the
+# game's (PUBLIC), so a __declspec(thread) stays thread-local. See
+# runtime/platform/ps3_declspec.h for why -fdeclspec is not enough.
+if(NOT MSVC)
+    target_compile_options(ps3recomp_runtime PUBLIC
+        "SHELL:-include ${CMAKE_CURRENT_SOURCE_DIR}/runtime/platform/ps3_declspec.h")
+endif()
+
 # HLE modules include their own headers
 target_include_directories(ps3recomp_runtime PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/libs/system"
@@ -150,11 +158,21 @@ if(WIN32)
         message(STATUS "  Pad:          SDL2 (${SDL2_DIR})")
     endif()
 else()
-    # cellPad and cellAudio select their SDL2 backends unconditionally off
-    # Windows (see PAD_BACKEND_SDL2 / AUDIO_BACKEND_SDL2), so SDL2 is required
-    # here -- docs/BUILDING.md already lists it as the Linux/macOS dependency.
-    find_package(SDL2 QUIET)
-    if(SDL2_FOUND)
+    # cellPad and cellAudio select their SDL2 backends off Windows (see
+    # PAD_BACKEND_SDL2 / AUDIO_BACKEND_SDL2), so SDL2 is required here --
+    # docs/BUILDING.md already lists it as the Linux/macOS dependency.
+    # PS3RECOMP_NO_SDL: no SDL2 at all -- the PS4 (libScePad, sceAudioOut,
+    # chosen by __ORBIS__) or a headless POSIX test build (an idle pad, the mix
+    # paced and dropped).
+    option(PS3RECOMP_NO_SDL "POSIX: build without SDL2 (PS4 backends on __ORBIS__, null ones elsewhere)" OFF)
+    if(PS3RECOMP_NO_SDL)
+        target_compile_definitions(ps3recomp_runtime PUBLIC PS3RECOMP_NO_SDL)
+        message(STATUS "  SDL2:         not used (PS3RECOMP_NO_SDL)")
+    else()
+        find_package(SDL2 QUIET)
+    endif()
+    if(PS3RECOMP_NO_SDL)
+    elseif(SDL2_FOUND)
         if(TARGET SDL2::SDL2)
             target_link_libraries(ps3recomp_runtime PRIVATE SDL2::SDL2)
         else()

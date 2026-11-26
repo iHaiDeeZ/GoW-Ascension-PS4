@@ -413,6 +413,9 @@ void spu_coh_unlock_tok(uint64_t held) { (void)held; spu_lockline_unlock(); }
 int  spu_ll_striped(void) { return 0; }
 void spu_ll_set_mode(int m) { (void)m; }
 static int ll_all_held(void) { return 1; }
+/* SPU_LL_STATS is MSVC-only too; the loader still reads both. */
+int g_spu_ll_stats = 0;
+__thread uint32_t g_spu_ll_hint;
 #endif
 
 /* ===========================================================================

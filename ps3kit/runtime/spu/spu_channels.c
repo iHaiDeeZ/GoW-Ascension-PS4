@@ -2343,7 +2343,12 @@ static __attribute__((noinline)) void spu_dec_hist_note(const spu_context* ctx, 
     if (!t0) { s_t0 = now; return; }
     if (now - t0 < 5000000ull || !__atomic_compare_exchange_n(&s_t0, &t0, now, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
         return;
+#ifdef _WIN32
     extern char __ImageBase;
+    const uintptr_t image_base = (uintptr_t)&__ImageBase;
+#else
+    const uintptr_t image_base = 0;   /* ELF hosts: absolute addresses */
+#endif
     static long long snap[DH];
     long long tot = 0;
     for (int k = 0; k < DH; k++) { snap[k] = __atomic_exchange_n(&s_n[k], 0, __ATOMIC_RELAXED); tot += snap[k]; }
@@ -2353,7 +2358,7 @@ static __attribute__((noinline)) void spu_dec_hist_note(const spu_context* ctx, 
         for (int k = 0; k < DH; k++) if (snap[k] > 0 && (best < 0 || snap[k] > snap[best])) best = k;
         if (best < 0) break;
         fprintf(stderr, "[dec-hist] %10lld  img=%d rva=0x%llX\n", snap[best], s_img[best],
-                (unsigned long long)((uintptr_t)s_ra[best] - (uintptr_t)&__ImageBase));
+                (unsigned long long)((uintptr_t)s_ra[best] - image_base));
         snap[best] = 0;
     }
 }

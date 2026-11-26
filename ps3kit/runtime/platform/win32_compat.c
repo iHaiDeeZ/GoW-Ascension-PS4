@@ -1183,13 +1183,81 @@ BOOL GetThreadTimes(HANDLE h, FILETIME* creation, FILETIME* exit,
 #else
     /* Per-thread user and system time apart needs /proc/self/task/<tid>/stat;
      * the CPU clock gives the sum, reported as user time. */
+#if defined(__ORBIS__)
+    /* The PS4 has no pthread_getcpuclockid: only the calling thread's own CPU
+     * clock can be read. */
+    struct timespec ts;
+    if (pthread_equal(pt, pthread_self()) && clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0)
+        ft_store(user, (unsigned long long)ts.tv_sec * 10000000ull
+                       + (unsigned long long)ts.tv_nsec / 100ull);
+#else
     clockid_t clk;
     struct timespec ts;
     if (pthread_getcpuclockid(pt, &clk) == 0 && clock_gettime(clk, &ts) == 0)
         ft_store(user, (unsigned long long)ts.tv_sec * 10000000ull
                        + (unsigned long long)ts.tv_nsec / 100ull);
 #endif
+#endif
     (void)pt;
+    return TRUE;
+}
+
+BOOL QueryThreadCycleTime(HANDLE h, ULONG64* cycles)
+{
+    if (!cycles) { SetLastError(ERROR_INVALID_PARAMETER); return FALSE; }
+    *cycles = 0;
+    if (h == GetCurrentThread()) {
+        struct timespec ts;
+        if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) != 0) return FALSE;
+        *cycles = (ULONG64)ts.tv_sec * 1000000000ull + (ULONG64)ts.tv_nsec;
+        return TRUE;
+    }
+    FILETIME cr, ex, ke, us;
+    if (!GetThreadTimes(h, &cr, &ex, &ke, &us)) return FALSE;
+    const ULONG64 k = ((ULONG64)ke.dwHighDateTime << 32) | ke.dwLowDateTime;
+    const ULONG64 u = ((ULONG64)us.dwHighDateTime << 32) | us.dwLowDateTime;
+    *cycles = (k + u) * 100ull;
+    return TRUE;
+}
+
+/* When the runtime first ran: the process's creation time as far as anything
+ * here can tell (a constructor runs before main). */
+static unsigned long long s_process_born_ft;
+__attribute__((constructor)) static void ps3__note_process_birth(void)
+{
+    FILETIME now;
+    GetSystemTimeAsFileTime(&now);
+    s_process_born_ft = ((unsigned long long)now.dwHighDateTime << 32) | now.dwLowDateTime;
+}
+
+BOOL GetProcessTimes(HANDLE process, FILETIME* creation, FILETIME* exit,
+                     FILETIME* kernel, FILETIME* user)
+{
+    (void)process;
+    ft_store(creation, s_process_born_ft);
+    ft_store(exit, 0);
+    ft_store(kernel, 0);
+    ft_store(user, 0);
+    struct timespec ts;
+    if (clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts) == 0)
+        ft_store(user, (unsigned long long)ts.tv_sec * 10000000ull + (unsigned long long)ts.tv_nsec / 100ull);
+    return TRUE;
+}
+
+BOOL GetProcessAffinityMask(HANDLE process, DWORD_PTR* process_mask, DWORD_PTR* system_mask)
+{
+    (void)process;
+#if defined(__ORBIS__)
+    /* sysconf(_SC_NPROCESSORS_ONLN) answers -1 on the PS4; an app has cores 0-6. */
+    long n = 7;
+#else
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    if (n < 1) n = 1;
+#endif
+    if (n > (long)(sizeof(DWORD_PTR) * 8)) n = (long)(sizeof(DWORD_PTR) * 8);
+    const DWORD_PTR mask = n >= (long)(sizeof(DWORD_PTR) * 8) ? ~(DWORD_PTR)0 : (((DWORD_PTR)1 << n) - 1);
+    if (process_mask) *process_mask = mask;
+    if (system_mask) *system_mask = mask;
     return TRUE;
 }
 

@@ -11,10 +11,20 @@
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#else
+#include "win32_compat.h"   /* SRWLOCK, Interlocked*, VirtualAlloc, vectored handlers on POSIX hosts */
 #endif
 #include <xmmintrin.h>
+#ifdef _MSC_VER
 #include <intrin.h>
+#else
+#include <x86intrin.h>
+#endif
 
+#ifdef _WIN32
+/* Recording and replay are Windows lab tools (SEH, FindFirstFile, vectored
+ * handlers over a reserved replay arena). Other hosts get the native registry
+ * and the dispatch alone: the end of this file. */
 typedef void (*spu_fn)(spu_context*);
 extern spu_fn spu_lookup(uint32_t addr, int image_id);
 extern void spu_overlay_note_get(spu_context* ctx, uint32_t ea, const uint8_t* ls, uint32_t size);
@@ -1693,3 +1703,95 @@ uint64_t spu_fnrec_image_hash(int image)
     for (int i = 0; i < s_nimgs; i++) if (s_imgs[i].image == image) return s_imgs[i].hash;
     return 0;
 }
+
+#else  /* !_WIN32 */
+
+/* POSIX hosts (the PS4, the Linux test build): natives register and the
+ * dispatch runs a wrapped function's native version when it has one and
+ * SPU_NATIVE does not leave it out, its lifted code otherwise. No recording,
+ * no replay, no variant keys. */
+#include "spu_iojrn.h"
+__thread const spu_iojrn_ops* t_spu_iojrn;   /* never set: no I/O journal */
+const spu_iojrn_rt* g_spu_iojrn_rt;
+void (*g_gpu_edge_hook)(spu_fn_desc* d, spu_context* ctx, int m, void (*run)(spu_fn_desc*, spu_context*, int));
+static struct { int image; uint32_t addr; spu_fn_t fn; } s_natives[512];
+static int s_nnatives;
+static struct { int image; uint64_t hash; } s_imgs[256];
+static int s_nimgs;
+
+void spu_native_register(int image, uint32_t addr, spu_fn_t fn)
+{
+    if (s_nnatives < 512) {
+        s_natives[s_nnatives].image = image;
+        s_natives[s_nnatives].addr = addr;
+        s_natives[s_nnatives].fn = fn;
+        s_nnatives++;
+    }
+}
+
+static spu_fn_t native_find(int image, uint32_t addr)
+{
+    for (int i = 0; i < s_nnatives; i++)
+        if (s_natives[i].image == image && s_natives[i].addr == addr) return s_natives[i].fn;
+    return NULL;
+}
+
+/* SPU_NATIVE=0: none; SPU_NATIVE=218:73E0,218:9090: only these; unset: all. */
+static int native_allowed(int image, uint32_t addr)
+{
+    const char* n = getenv("SPU_NATIVE");
+    if (!n) return 1;
+    if (n[0] == '0' && n[1] == 0) return 0;
+    for (const char* p = n; *p; ) {
+        char* end;
+        const long img = strtol(p, &end, 10);
+        if (*end == ':') {
+            const unsigned long a = strtoul(end + 1, &end, 16);
+            if (img == image && a == addr) return 1;
+        }
+        while (*end && *end != ',') end++;
+        p = *end == ',' ? end + 1 : end;
+    }
+    return 0;
+}
+
+void spu_fnrec_note_image(int image, const char* src_hash, int float_mode)
+{
+    (void)float_mode;
+    if (s_nimgs < 256 && src_hash) {
+        s_imgs[s_nimgs].image = image;
+        s_imgs[s_nimgs].hash = strtoull(src_hash, NULL, 16);
+        s_nimgs++;
+    }
+}
+
+void spu_fn_dispatch(spu_fn_desc* d, spu_context* ctx)
+{
+    int m = d->mode;
+    if (m < 0) {
+        if (!d->native) d->native = native_find(d->image, d->addr);
+        m = d->native && native_allowed(d->image, d->addr) ? 2 : 0;
+        d->mode = m;
+    }
+    __atomic_add_fetch(&d->calls, 1, __ATOMIC_RELAXED);
+    if (m == 2) d->native(ctx);
+    else d->lifted(ctx);
+}
+
+spu_fn_t spu_fn_native_for(int image, uint32_t addr)
+{
+    const spu_fn_t f = native_find(image, addr);
+    return f && native_allowed(image, addr) ? f : NULL;
+}
+
+int spu_fnrec_job_drain(void) { return 0; }
+int spu_fnrec_job_watched(void) { return 0; }
+int spu_fnrec_replay_native(void) { return 0; }
+uint64_t spu_fnrec_image_hash(int image)
+{
+    for (int i = 0; i < s_nimgs; i++) if (s_imgs[i].image == image) return s_imgs[i].hash;
+    return 0;
+}
+int spu_fnrec_replay_main(void) { return -1; }
+
+#endif /* _WIN32 */

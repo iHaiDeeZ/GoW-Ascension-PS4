@@ -21,6 +21,7 @@
 #include "ppu_recomp.h"   /* ppu_context */
 #include "ps3emu/nid.h"   /* ps3_nid_table, ps3_nid_entry */
 #include "ps3emu/milestone.h" /* ps3_msf -- boot milestone log */
+#include "../platform/win32_compat.h"   /* SRWLOCK on POSIX hosts (the PS3_WKLINFO_HIST table) */
 #include <stdlib.h>       /* getenv */
 #include <stdint.h>
 #include <stdio.h>

@@ -35,7 +35,18 @@ extern uint32_t sys_event_queue_create_direct(uint64_t key, int32_t size);
  * Backend selection
  * -----------------------------------------------------------------------*/
 
-#if defined(PS3RECOMP_AUDIO_USE_SDL2)
+/* PS4 (__ORBIS__): sceAudioOut, 48 kHz float stereo. PS3RECOMP_NO_SDL (a
+ * POSIX host without SDL2, the headless Linux test build): the mix is paced
+ * by the clock and dropped. */
+#if defined(__ORBIS__)
+  #define AUDIO_BACKEND_SDL2    0
+  #define AUDIO_BACKEND_WASAPI  0
+  #define AUDIO_BACKEND_PS4     1
+#elif defined(PS3RECOMP_NO_SDL) && !defined(_WIN32)
+  #define AUDIO_BACKEND_SDL2    0
+  #define AUDIO_BACKEND_WASAPI  0
+  #define AUDIO_BACKEND_NULL    1
+#elif defined(PS3RECOMP_AUDIO_USE_SDL2)
   #define AUDIO_BACKEND_SDL2    1
   #define AUDIO_BACKEND_WASAPI  0
 #elif defined(_WIN32)
@@ -44,6 +55,12 @@ extern uint32_t sys_event_queue_create_direct(uint64_t key, int32_t size);
 #else
   #define AUDIO_BACKEND_SDL2    1
   #define AUDIO_BACKEND_WASAPI  0
+#endif
+#ifndef AUDIO_BACKEND_PS4
+  #define AUDIO_BACKEND_PS4     0
+#endif
+#ifndef AUDIO_BACKEND_NULL
+  #define AUDIO_BACKEND_NULL    0
 #endif
 
 #if AUDIO_BACKEND_WASAPI
@@ -415,6 +432,143 @@ static u32 audio_backend_queued_samples(void)
 }
 
 #endif /* AUDIO_BACKEND_SDL2 */
+
+#if AUDIO_BACKEND_PS4 || AUDIO_BACKEND_NULL
+
+/* A ring of stereo frames between the mixer thread (the one producer) and an
+ * output thread (the one consumer). On the PS4 the output thread hands the
+ * port one block of CELL_AUDIO_BLOCK_SAMPLES at a time with sceAudioOutOutput,
+ * which blocks until the port takes the next buffer, so the hardware paces it;
+ * an empty ring plays silence rather than stopping the port. The null backend
+ * paces itself on the clock instead and drops the samples. */
+#include <stdatomic.h>
+#include <pthread.h>
+#include <time.h>
+#include <unistd.h>
+#if AUDIO_BACKEND_PS4
+  #include <orbis/AudioOut.h>
+  #include "ps4_kit.h"
+#endif
+
+#define AUDIO_RING_FRAMES (CELL_AUDIO_BLOCK_SAMPLES * 16)   /* 85 ms at 48 kHz */
+static float           s_ring[AUDIO_RING_FRAMES * 2];
+static _Atomic u64     s_ring_head;   /* frames written (mixer) */
+static _Atomic u64     s_ring_tail;   /* frames played (output thread) */
+static _Atomic int     s_out_running;
+static pthread_t       s_out_thread;
+static int             s_out_started;
+#if AUDIO_BACKEND_PS4
+static int32_t         s_ps4_port = -1;
+#endif
+static u64             s_underruns;
+
+static void* audio_out_main(void* arg)
+{
+    (void)arg;
+#if AUDIO_BACKEND_PS4
+    pthread_set_name_np(pthread_self(), "cellAudio out");
+    ps4_kit_set_thread_priority(400);   /* the kit's audio level: above every game thread */
+#endif
+    float block[CELL_AUDIO_BLOCK_SAMPLES * 2];
+#if AUDIO_BACKEND_NULL
+    struct timespec next;
+    clock_gettime(CLOCK_MONOTONIC, &next);
+#endif
+    while (atomic_load_explicit(&s_out_running, memory_order_relaxed)) {
+        const u64 tail = atomic_load_explicit(&s_ring_tail, memory_order_relaxed);
+        const u64 head = atomic_load_explicit(&s_ring_head, memory_order_acquire);
+        if (head - tail >= CELL_AUDIO_BLOCK_SAMPLES) {
+            for (u32 i = 0; i < CELL_AUDIO_BLOCK_SAMPLES; i++) {
+                const u32 at = (u32)((tail + i) % AUDIO_RING_FRAMES);
+                block[i * 2] = s_ring[at * 2];
+                block[i * 2 + 1] = s_ring[at * 2 + 1];
+            }
+            atomic_store_explicit(&s_ring_tail, tail + CELL_AUDIO_BLOCK_SAMPLES, memory_order_release);
+        } else {
+            memset(block, 0, sizeof block);
+            s_underruns++;
+        }
+#if AUDIO_BACKEND_PS4
+        const int32_t r = sceAudioOutOutput(s_ps4_port, block);
+        if (r < 0) {
+            printf("[cellAudio] sceAudioOutOutput failed: %08X; output stopped\n", (unsigned)r);
+            break;
+        }
+#else
+        next.tv_nsec += (long)(1000000000ull * CELL_AUDIO_BLOCK_SAMPLES / CELL_AUDIO_SAMPLE_RATE);
+        while (next.tv_nsec >= 1000000000L) { next.tv_nsec -= 1000000000L; next.tv_sec++; }
+        clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, NULL);
+#endif
+    }
+    return NULL;
+}
+
+static int audio_backend_init(void)
+{
+    atomic_store(&s_ring_head, 0);
+    atomic_store(&s_ring_tail, 0);
+#if AUDIO_BACKEND_PS4
+    const int32_t init = sceAudioOutInit();
+    /* 255 = the system user: plays whoever is signed in */
+    s_ps4_port = sceAudioOutOpen(255, ORBIS_AUDIO_OUT_PORT_TYPE_MAIN, 0, CELL_AUDIO_BLOCK_SAMPLES,
+                                 CELL_AUDIO_SAMPLE_RATE, ORBIS_AUDIO_OUT_PARAM_FORMAT_FLOAT_STEREO);
+    printf("[cellAudio] PS4 backend: sceAudioOutInit %08X, port %d\n", (unsigned)init, (int)s_ps4_port);
+    if (s_ps4_port < 0) return -1;
+    int32_t volume[2] = {32768, 32768};   /* 0 dB */
+    sceAudioOutSetVolume(s_ps4_port, 0x3, volume);
+#else
+    printf("[cellAudio] null backend: the mix is paced at 48 kHz and dropped\n");
+#endif
+    atomic_store(&s_out_running, 1);
+    s_out_started = pthread_create(&s_out_thread, NULL, audio_out_main, NULL) == 0;
+    return s_out_started ? 0 : -1;
+}
+
+static void audio_backend_shutdown(void)
+{
+    atomic_store(&s_out_running, 0);
+    if (s_out_started) {
+        pthread_join(s_out_thread, NULL);
+        s_out_started = 0;
+    }
+#if AUDIO_BACKEND_PS4
+    if (s_ps4_port >= 0) {
+        sceAudioOutOutput(s_ps4_port, NULL);   /* waits for the last buffer */
+        sceAudioOutClose(s_ps4_port);
+        s_ps4_port = -1;
+    }
+#endif
+}
+
+static void audio_backend_submit(const float* stereo_samples, u32 num_samples)
+{
+    u64 head = atomic_load_explicit(&s_ring_head, memory_order_relaxed);
+    const u64 tail = atomic_load_explicit(&s_ring_tail, memory_order_acquire);
+    if (head - tail + num_samples > AUDIO_RING_FRAMES) return;   /* full: the mixer asked without room */
+    for (u32 i = 0; i < num_samples; i++) {
+        const u32 at = (u32)((head + i) % AUDIO_RING_FRAMES);
+        s_ring[at * 2] = stereo_samples[i * 2];
+        s_ring[at * 2 + 1] = stereo_samples[i * 2 + 1];
+    }
+    atomic_store_explicit(&s_ring_head, head + num_samples, memory_order_release);
+}
+
+/* About four blocks ahead of the port, as the SDL backend keeps. */
+static int audio_backend_room(void)
+{
+    if (!s_out_started) return -1;
+    const u64 fill = atomic_load(&s_ring_head) - atomic_load(&s_ring_tail);
+    return fill < CELL_AUDIO_BLOCK_SAMPLES * 4 ? CELL_AUDIO_BLOCK_SAMPLES : 0;
+}
+
+static void audio_backend_wait(void) { usleep(1000); }
+
+static u32 audio_backend_queued_samples(void)
+{
+    return (u32)(atomic_load(&s_ring_head) - atomic_load(&s_ring_tail));
+}
+
+#endif /* AUDIO_BACKEND_PS4 || AUDIO_BACKEND_NULL */
 
 #if AUDIO_BACKEND_WASAPI
 

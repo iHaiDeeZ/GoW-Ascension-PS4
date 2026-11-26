@@ -787,6 +787,28 @@ HANDLE CreateWaitableTimerW(void* sa, BOOL manual_reset, LPCWSTR name);
 BOOL   SetWaitableTimer(HANDLE h, const LARGE_INTEGER* due, LONG period_ms,
                         void* completion, void* arg, BOOL resume);
 BOOL   CancelWaitableTimer(HANDLE h);
+/* The Ex forms: of the flags only manual reset changes anything here (the
+ * shim's timers are already as precise as the host's clock), and access rights
+ * are not enforced. */
+#ifndef CREATE_WAITABLE_TIMER_MANUAL_RESET
+#  define CREATE_WAITABLE_TIMER_MANUAL_RESET    0x00000001u
+#endif
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#  define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002u
+#endif
+#ifndef TIMER_ALL_ACCESS
+#  define TIMER_ALL_ACCESS                      0x001F0003u
+#endif
+static inline HANDLE CreateWaitableTimerExA(void* sa, LPCSTR name, DWORD flags, DWORD access)
+{
+    (void)access;
+    return CreateWaitableTimerA(sa, (flags & CREATE_WAITABLE_TIMER_MANUAL_RESET) != 0, name);
+}
+static inline HANDLE CreateWaitableTimerExW(void* sa, LPCWSTR name, DWORD flags, DWORD access)
+{
+    (void)access;
+    return CreateWaitableTimerW(sa, (flags & CREATE_WAITABLE_TIMER_MANUAL_RESET) != 0, name);
+}
 
 HANDLE CreateThread(void* sa, SIZE_T stack, PS3_THREAD_FN fn, LPVOID arg,
                     DWORD flags, DWORD* out_tid);
@@ -954,6 +976,17 @@ BOOL   DuplicateHandle(HANDLE src_process, HANDLE src, HANDLE dst_process,
  * without parsing /proc, so it reports the total as user time and zero kernel. */
 BOOL   GetThreadTimes(HANDLE h, FILETIME* creation, FILETIME* exit,
                       FILETIME* kernel, FILETIME* user);
+
+/* The calling thread's CPU time in ns, for the cycle counts callers compare
+ * with each other (never converted to seconds here). Another thread's: its
+ * GetThreadTimes total. 0 and FALSE where the host keeps no per-thread clock. */
+BOOL   QueryThreadCycleTime(HANDLE h, ULONG64* cycles);
+/* Creation = when the runtime first ran (a constructor in win32_compat.c), in
+ * GetSystemTimeAsFileTime's units; kernel 0 and user = the process's CPU time. */
+BOOL   GetProcessTimes(HANDLE process, FILETIME* creation, FILETIME* exit,
+                       FILETIME* kernel, FILETIME* user);
+/* The cores the process may run on, as a mask (the PS4 gives an app 7). */
+BOOL   GetProcessAffinityMask(HANDLE process, DWORD_PTR* process_mask, DWORD_PTR* system_mask);
 
 /* A snapshot of the shim's thread table, which is what TH32CS_SNAPTHREAD gets
  * you here: threads the shim created plus every thread since adopted. Threads
