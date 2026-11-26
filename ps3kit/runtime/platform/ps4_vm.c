@@ -23,6 +23,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <pthread.h>
+#include <unistd.h>
 #include <sys/mman.h>
 
 #include "ps4_vm.h"
@@ -48,6 +49,11 @@ static uint8_t         s_mapped[PS4VM_GRANULES / 8];   /* 1 bit per granule: bac
 static pthread_mutex_t s_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t        s_committed;                     /* bytes backed so far */
 static uint32_t        s_maps;                          /* direct memory mappings made */
+
+/* The last failure to back a range, reported once s_lock is let go: a print with the lock held could wait
+ * for good on the stdio lock of a thread whose own guest-memory fault waits for s_lock (and from the fault
+ * handler, stdio is no place to be at all). kind: 1 the map failed, 2 out of direct memory. */
+static volatile uint32_t s_fail_kind, s_fail_addr, s_fail_kib, s_fail_rc;
 
 static inline int  granule_mapped(uint32_t g) { return (s_mapped[g >> 3] >> (g & 7)) & 1; }
 static inline void granule_set(uint32_t g)    { s_mapped[g >> 3] |= (uint8_t)(1u << (g & 7)); }
@@ -101,14 +107,17 @@ static int map_run(uint8_t* base, uint32_t g0, uint32_t g1)
                     s_maps++;
                     break;
                 }
-                printf("[vm] PS4: map of %zu KiB at guest 0x%08X failed: %08X\n", len >> 10,
-                       (unsigned)((uint64_t)g0 * PS4VM_GRANULE), (unsigned)r);
+                s_fail_kind = 1;
+                s_fail_addr = (uint32_t)((uint64_t)g0 * PS4VM_GRANULE);
+                s_fail_kib = (uint32_t)(len >> 10);
+                s_fail_rc = (uint32_t)r;
                 return -1;
             }
             if (n == 1) {
-                printf("[vm] PS4: out of direct memory at guest 0x%08X (%llu MiB backed in %u maps): %08X\n",
-                       (unsigned)((uint64_t)g0 * PS4VM_GRANULE), (unsigned long long)(s_committed >> 20), s_maps,
-                       (unsigned)r);
+                s_fail_kind = 2;
+                s_fail_addr = (uint32_t)((uint64_t)g0 * PS4VM_GRANULE);
+                s_fail_kib = PS4VM_GRANULE >> 10;
+                s_fail_rc = (uint32_t)r;
                 return -1;
             }
             n /= 2;   /* fragmented: smaller blocks */
@@ -118,7 +127,21 @@ static int map_run(uint8_t* base, uint32_t g0, uint32_t g1)
     return 0;
 }
 
-int ps4_vm_commit(uint8_t* base, uint32_t addr, uint32_t size)
+/* The failure map_run kept: raw = from the fault handler (a plain write to the log's descriptor). */
+static void report_failure(int raw)
+{
+    char line[200];
+    const int n = s_fail_kind == 1
+        ? snprintf(line, sizeof line, "[vm] PS4: map of %u KiB at guest 0x%08X failed: %08X\n", s_fail_kib,
+                   s_fail_addr, s_fail_rc)
+        : snprintf(line, sizeof line, "[vm] PS4: out of direct memory at guest 0x%08X (%llu MiB backed in %u maps): "
+                   "%08X\n", s_fail_addr, (unsigned long long)(s_committed >> 20), s_maps, s_fail_rc);
+    if (n <= 0) return;
+    if (raw) (void)!write(2, line, (size_t)n < sizeof line ? (size_t)n : sizeof line - 1);
+    else fputs(line, stdout);
+}
+
+static int commit_range(uint8_t* base, uint32_t addr, uint32_t size)
 {
     if (!base || !size) return 0;
     const uint64_t end = (uint64_t)addr + size;
@@ -134,6 +157,13 @@ int ps4_vm_commit(uint8_t* base, uint32_t addr, uint32_t size)
         g = e;
     }
     pthread_mutex_unlock(&s_lock);
+    return rc;
+}
+
+int ps4_vm_commit(uint8_t* base, uint32_t addr, uint32_t size)
+{
+    const int rc = commit_range(base, addr, size);
+    if (rc) report_failure(0);
     return rc;
 }
 
@@ -183,10 +213,12 @@ static void ps4_vm_fault(int sig, siginfo_t* si, void* uctx)
     const uintptr_t base = (uintptr_t)s_fault_base;
     if (base && at >= base && at < base + (uintptr_t)PS4VM_SIZE) {
         const uint32_t addr = (uint32_t)(at - base);
-        if (!granule_mapped(addr / PS4VM_GRANULE) &&
-            ps4_vm_commit(s_fault_base, addr & ~(PS4VM_GRANULE - 1), PS4VM_GRANULE) == 0) {
-            __atomic_add_fetch(&s_fault_commits, 1, __ATOMIC_RELAXED);
-            return;   /* backed now: the instruction runs again */
+        if (!granule_mapped(addr / PS4VM_GRANULE)) {
+            if (commit_range(s_fault_base, addr & ~(PS4VM_GRANULE - 1), PS4VM_GRANULE) == 0) {
+                __atomic_add_fetch(&s_fault_commits, 1, __ATOMIC_RELAXED);
+                return;   /* backed now: the instruction runs again */
+            }
+            report_failure(1);   /* then the crash handler: a crash report, not a silent stop */
         }
         /* Already backed (a protection fault) or no memory left: not ours. */
     }

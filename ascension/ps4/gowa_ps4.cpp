@@ -141,32 +141,117 @@ __attribute__((constructor(200))) void gowa_early() {
     set_default("MESA_SHADER_CACHE_DIR", "/data/GOWA/mesacache");
     ps4_d3dcompile_setup("/data/GOWA/d3dcompile", "/app0/shaders/d3dcompile.pack", 9333);
 #endif
+
+    // The game's own anti-aliasing (MLAA) was SPU work on the PS3; here it is CPU work, and the renderer holds
+    // each frame's GET_REPORT until those SPU tasks finish (GCM_REPORT_SPU_HOLD_MS): v00.04 waited ~65 ms of
+    // every frame for them (13 fps). Off on the PS4; the renderer's SMAA on the GPU (LD_SMAA, a title
+    // default) smooths the finished frame instead. PS3_PATCHES in env.txt picks other patches (the list
+    // replaces this one: "Disable MLAA|Unlock FPS" for both).
+    set_default("PS3_PATCHES", "Disable MLAA");
+
+    // Scheduling. The PS4 gives threads of one priority no turns (a busy thread keeps its core until it
+    // blocks) and never boosts a starved one, unlike Windows, which the title's defaults were tuned on.
+    //   SPURS_KERNEL_SPIN: the title's "auto" spins the SPURS kernel on a core of its own from 8 cores up and
+    //     not below (the core is one the SPU workers need: 4 cores 23.8 -> 35.2 fps); the runtime's PS4 build
+    //     took the PS4 for a big CPU and spun it on one of its 7.
+    //   New threads start at the default 700 rather than their creator's priority; the runtime's
+    //   SetThreadPriority levels now map to PS4 priorities around it (ps3kit win32_compat.c, PS3_PS4_PRIO=0: off).
+    set_default("SPURS_KERNEL_SPIN", "0");
+    ps4_kit_set_new_thread_priority(700);
+
+    // The kit's hot-spot profiler (profile.log every 10 s), for a slow spot: GOWA_PROFILER=1 in env.txt.
+    const char* prof = getenv("GOWA_PROFILER");
+    if (prof && prof[0] == '1') ps4_hot_profiler_set_enabled(1);
 }
 
-// Every GOWA_STATUS_SECONDS (30; 0: never) a line with the host stacks, the shaders' sources and the
-// frames shown.
+// Memory, for the status line: the largest free block of direct memory, the free flexible memory.
+extern "C" int32_t sceKernelAvailableFlexibleMemorySize(size_t* size);
+extern "C" int32_t sceKernelAvailableDirectMemorySize(off_t start, off_t end, size_t align, off_t* start_out,
+                                                      size_t* size_out);
+extern "C" size_t sceKernelGetDirectMemorySize(void);
+extern "C" uint64_t ps4_vm_committed_bytes(void);  // ps3kit runtime/platform/ps4_vm.c: the guest's backed memory
+
+// Every GOWA_STATUS_SECONDS (10; 0: never) a line with memory (direct, flexible, the heap, the guest's), the
+// host stacks, the shaders' sources and the frames shown; the heap's empty overflow heaps go back meanwhile.
 void* status_thread(void*) {
     const char* e = getenv("GOWA_STATUS_SECONDS");
-    const int every = e && *e ? atoi(e) : 30;
+    const int every = e && *e ? atoi(e) : 10;
     if (every <= 0) return nullptr;
     for (;;) {
         sleep((unsigned)every);
+        ps4_heap_trim();
+        size_t flexible = 0, direct = 0;
+        off_t at = 0;
+        sceKernelAvailableFlexibleMemorySize(&flexible);
+        sceKernelAvailableDirectMemorySize(0, (off_t)sceKernelGetDirectMemorySize(), 16384, &at, &direct);
+        char heap[160];
+        ps4rt_heap_report(heap, sizeof heap);
         ps4_kit_lazy_stack_stats_t s;
         ps4_kit_lazy_stack_stats(&s);
-        printf("[ps4] status: stacks %u (%u growth faults, %llu MiB backed)", s.stacks, s.faults,
-               (unsigned long long)(s.backed_bytes >> 20));
+        char line[640];
+        int n = snprintf(line, sizeof line,
+                         "[ps4] status: memory: direct largest free %zu MiB, flexible free %zu MiB, guest %llu MiB, "
+                         "%s; stacks %u (%u growth faults, %llu MiB)",
+                         direct >> 20, flexible >> 20, (unsigned long long)(ps4_vm_committed_bytes() >> 20), heap,
+                         s.stacks, s.faults, (unsigned long long)(s.backed_bytes >> 20));
 #if defined(PS3RECOMP_VKD3D)
         ps4_d3dcompile_stats_t c;
         ps4_d3dcompile_stats(&c);
         ps4_d3d12_present_stats_t p;
         ps4_d3d12_present_stats(&p);
-        printf("; shaders: pack %llu, cache %llu, helper %llu (%llu refused, %u connected), vkd3d %llu (%llu "
-               "failed); frames %llu shown, %llu dropped (%ux%u)",
-               c.pack, c.cache, c.helper, c.helper_failed, c.helpers, c.vkd3d, c.vkd3d_failed, p.presents,
-               p.dropped, p.back_width, p.back_height);
+        if (n > 0 && n < (int)sizeof line)
+            n += snprintf(line + n, sizeof line - (size_t)n,
+                          "; shaders: pack %llu, cache %llu, helper %llu (%llu refused, %u connected), vkd3d %llu "
+                          "(%llu failed); frames %llu shown, %llu dropped",
+                          c.pack, c.cache, c.helper, c.helper_failed, c.helpers, c.vkd3d, c.vkd3d_failed,
+                          p.presents, p.dropped);
 #endif
-        printf("\n");
+        printf("%s\n", line);
     }
+    return nullptr;
+}
+
+// A game that shows no frame for GOWA_HANG_SECONDS (20; 0: never) after its first one: every thread's stack,
+// and which of them is inside the heap or the stdio lock, into /data/GOWA/hang.log (the kit's dump: signals
+// and plain writes, no stdio and no heap, so a game stuck on either still gets one); a second dump a minute
+// later if it still stands. v00.04 stopped at frame 979 with every thread's log lines, this one's included.
+void* watchdog_thread(void*) {
+#if defined(PS3RECOMP_VKD3D)
+    const char* e = getenv("GOWA_HANG_SECONDS");
+    const int limit = e && *e ? atoi(e) : 20;
+    if (limit <= 0) return nullptr;
+    unsigned long long last = 0;
+    int still = 0, dumps = 0;
+    for (;;) {
+        sleep(1);
+        ps4_d3d12_present_stats_t p;
+        ps4_d3d12_present_stats(&p);
+        const unsigned long long seen = p.presents + p.dropped;
+        if (seen != last) {
+            last = seen;
+            still = 0;
+            dumps = 0;
+            continue;
+        }
+        if (!seen) continue;  // no frame yet: the boot
+        still++;
+        if ((dumps == 0 && still >= limit) || (dumps == 1 && still >= limit + 60)) {
+            // memory from the kernel only (the heap's own report takes its lock, which may be the one stuck)
+            size_t flexible = 0, direct = 0;
+            off_t at = 0;
+            sceKernelAvailableFlexibleMemorySize(&flexible);
+            sceKernelAvailableDirectMemorySize(0, (off_t)sceKernelGetDirectMemorySize(), 16384, &at, &direct);
+            char reason[200];
+            snprintf(reason, sizeof reason,
+                     "no frame for %d s (after frame %llu); direct largest free %zu MiB, flexible free %zu MiB, "
+                     "guest %llu MiB",
+                     still, seen, direct >> 20, flexible >> 20,
+                     (unsigned long long)(ps4_vm_committed_bytes() >> 20));
+            ps4_dump_thread_stacks("/data/GOWA/hang.log", reason);
+            dumps++;
+        }
+    }
+#endif
     return nullptr;
 }
 
@@ -188,8 +273,9 @@ extern "C" const char* ps4_app_startup(void) {
         "/app0/game/PS3_GAME/USRDIR/EBOOT.ELF",
         "/data/GOWA/game/PS3_GAME/USRDIR/EBOOT.ELF",
     };
-    pthread_t status;
+    pthread_t status, watchdog;
     if (pthread_create(&status, nullptr, status_thread, nullptr) == 0) pthread_detach(status);
+    if (pthread_create(&watchdog, nullptr, watchdog_thread, nullptr) == 0) pthread_detach(watchdog);
 
     for (const char* elf : kElfs) {
         if (exists(elf)) {

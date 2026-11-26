@@ -424,6 +424,10 @@ BOOL CancelWaitableTimer(HANDLE h)
  * it is another one). Best effort on every host: the point is to keep the
  * PPU, SPU-worker and RSX threads ahead of housekeeping, not to promise a
  * scheduler class. */
+#if defined(__ORBIS__)
+int ps3_ps4_setprio(pthread_t thread, int prio) __asm__("scePthreadSetprio");   /* libkernel */
+#endif
+
 static void apply_priority(pthread_t pt, DWORD tid, int level, int is_self)
 {
 #if defined(__APPLE__)
@@ -468,6 +472,26 @@ static void apply_priority(pthread_t pt, DWORD tid, int level, int is_self)
     if (is_self) tid = (DWORD)syscall(SYS_gettid);
     if (tid) setpriority(PRIO_PROCESS, (id_t)tid, nice);
     (void)pt;
+#elif defined(__ORBIS__)
+    /* The PS4: 256 (highest) .. 767 (lowest), 700 every thread's default, and threads of one priority get no
+     * turns -- a busy thread keeps its core until it blocks -- nor does a starved one get the boost Windows
+     * gives it after a few seconds. So only the order counts: the levels map to steps around 700 (Max Payne
+     * 3's PS4 layout, 640..760), TIME_CRITICAL (the audio mixer, which sleeps between blocks) far above.
+     * Without this every level was 700: the audio mixer, the short pipeline builds a flush waits for and the
+     * background builders all queued behind whatever busy thread held their core. PS3_PS4_PRIO=0: off. */
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("PS3_PS4_PRIO"); on = !(e && e[0] == '0'); }
+    if (!on) { (void)pt; (void)tid; (void)is_self; return; }
+    int prio;
+    if      (level >= THREAD_PRIORITY_TIME_CRITICAL) prio = 400;
+    else if (level >= THREAD_PRIORITY_HIGHEST)       prio = 640;
+    else if (level >= THREAD_PRIORITY_ABOVE_NORMAL)  prio = 670;
+    else if (level >= THREAD_PRIORITY_NORMAL)        prio = 700;
+    else if (level >= THREAD_PRIORITY_BELOW_NORMAL)  prio = 730;
+    else if (level >= THREAD_PRIORITY_LOWEST)        prio = 750;
+    else                                             prio = 767;
+    ps3_ps4_setprio(pt, prio);
+    (void)tid; (void)is_self;
 #else
     (void)pt; (void)tid; (void)level; (void)is_self;
 #endif
