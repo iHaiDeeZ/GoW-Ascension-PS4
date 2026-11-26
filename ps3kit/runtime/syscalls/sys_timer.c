@@ -6,6 +6,7 @@
 #define _DEFAULT_SOURCE /* tm_gmtoff on glibc */
 #endif
 #include "../platform/win32_compat.h"   /* ps3_host_thread_name */
+#include <errno.h>
 #include "sys_timer.h"
 #include <time.h>
 #include "sys_event.h"
@@ -516,7 +517,9 @@ int64_t sys_timer_usleep(ppu_context* ctx)
         struct timespec ts;
         ts.tv_sec  = (time_t)(usec / 1000000);
         ts.tv_nsec = (long)((usec % 1000000) * 1000);
-        nanosleep(&ts, NULL);
+        /* the whole time: a signal (a host profiler's sample, a thread dump) ends nanosleep early, and the guest's
+         * sleep would come back short; the time left is slept again */
+        while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {}
     }
 #endif
 

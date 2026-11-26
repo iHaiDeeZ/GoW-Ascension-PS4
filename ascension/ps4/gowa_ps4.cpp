@@ -184,6 +184,28 @@ extern "C" uint64_t ps4_vm_committed_bytes(void);  // ps3kit runtime/platform/ps
 // ps3kit runtime/spu/spu_interp.c: the SPU code run by the interpreter since the last call (none lifted for it)
 extern "C" void spu_interp_report(char* out, size_t size, int top);
 
+// Sleeps the whole `ms` on the monotonic clock: the kit's profiler and thread dumps signal every thread, and a
+// signal ends sleep()/nanosleep() early (v00.07's status line came every few hundred ms instead of every 10 s,
+// and the watchdog's seconds ran ahead of the clock).
+void sleep_ms(long ms) {
+    timespec until;
+    clock_gettime(CLOCK_MONOTONIC, &until);
+    until.tv_sec += ms / 1000;
+    until.tv_nsec += (ms % 1000) * 1000000L;
+    if (until.tv_nsec >= 1000000000L) {
+        until.tv_sec++;
+        until.tv_nsec -= 1000000000L;
+    }
+    for (;;) {
+        timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        long long left = (long long)(until.tv_sec - now.tv_sec) * 1000000000LL + (until.tv_nsec - now.tv_nsec);
+        if (left <= 0) return;
+        timespec part = {(time_t)(left / 1000000000LL), (long)(left % 1000000000LL)};
+        nanosleep(&part, nullptr);
+    }
+}
+
 // Every GOWA_STATUS_SECONDS (10; 0: never) a line with memory (direct, flexible, the heap, the guest's), the
 // host stacks, the shaders' sources and the frames shown; the heap's empty overflow heaps go back meanwhile.
 void* status_thread(void*) {
@@ -195,7 +217,7 @@ void* status_thread(void*) {
     const int every = e && *e ? atoi(e) : 10;
     if (every <= 0) return nullptr;
     for (;;) {
-        sleep((unsigned)every);
+        sleep_ms(every * 1000L);
         ps4_heap_trim();
         size_t flexible = 0, direct = 0;
         off_t at = 0;
@@ -261,7 +283,7 @@ void* watchdog_thread(void*) {
     unsigned long long last = 0;
     int still = 0, dumps = 0;
     for (;;) {
-        sleep(1);
+        sleep_ms(1000);
         ps4_d3d12_present_stats_t p;
         ps4_d3d12_present_stats(&p);
         const unsigned long long seen = p.presents + p.dropped;
