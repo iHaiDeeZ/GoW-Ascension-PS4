@@ -20,9 +20,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sched.h>
 #include <time.h>
 #include <unistd.h>
+#include <xmmintrin.h>
+
+#include <atomic>
 
 #include "ps4_kit.h"
 #include "ps4_kit_diag.h"
@@ -159,20 +166,22 @@ __attribute__((constructor(200))) void gowa_early() {
     set_default("SPURS_KERNEL_SPIN", "0");
     ps4_kit_set_new_thread_priority(700);
 
-    // New pipelines. The renderer's "floor zero" holds a frame until every pipeline its draws need is built, so no
-    // frame is shown with a draw missing. A pipeline is built on the PS4 by RADV on a Jaguar core that the SPU
-    // workers share: v00.06's menu held frames 1-6 s at a time (frame 1131: 6.4 s for 23 pipelines). Off here: a
-    // draw whose pipeline is still building is left out of the frame, and after LD_PSO_MAX_SKIP_MS (250) the frame
-    // waits for it, up to LD_PSO_FORCE_MS (100) a frame - a few frames with a missing draw the first time a
-    // console sees it (the GPU driver's cache keeps them for the next run), never a stall of seconds.
-    // LD_FLOOR_ZERO=1 in env.txt: the hold again.
-    set_default("LD_FLOOR_ZERO", "0");
+    // New pipelines: the renderer's "floor zero" (its default) holds a frame until every pipeline its draws need is
+    // built. v00.07/v00.08 turned it off (LD_FLOOR_ZERO=0: a draw whose pipeline was building was left out) and the
+    // screen stayed black for minutes while the game drew ~950 draws a frame: what it left out included the passes
+    // that put the picture on the presented surface. LD_FLOOR_ZERO=0 in env.txt: off again (for a test).
 
-    // The kit's hot-spot profiler: every 10 s profile.log names the functions the threads spend their time in
-    // (lifted PPU and SPU functions by guest address, the runtime's own): the list of code worth making native.
-    // On by default for now (~50 samples a second a thread); GOWA_PROFILER=0 in env.txt: off.
+    // The kit's hot-spot profiler (profile.log every 10 s: the functions each thread spends its time in) signals
+    // every thread ~50 times a second; that cut the game's sleeps short and slowed it (v00.07/v00.08 had it on).
+    // Off unless asked: the lab's "profile on" (scripts/gowa-lab.py), or GOWA_PROFILER=1 in env.txt.
     const char* prof = getenv("GOWA_PROFILER");
-    if (!(prof && prof[0] == '0')) ps4_hot_profiler_set_enabled(1);
+    if (prof && prof[0] == '1') ps4_hot_profiler_set_enabled(1);
+
+    // Pictures for the lab ("shot"): the renderer's frame dump (LD_FRAME_DUMP) into /data/GOWA/shots, only when
+    // asked (no periodic dumps: LD_FRAME_DUMP_FROM past any frame).
+    make_dir("/data/GOWA/shots");
+    set_default("LD_FRAME_DUMP", "/data/GOWA/shots");
+    set_default("LD_FRAME_DUMP_FROM", "2000000000");
 }
 
 // Memory, for the status line: the largest free block of direct memory, the free flexible memory.
@@ -187,6 +196,8 @@ extern "C" void spu_interp_report(char* out, size_t size, int top);
 // Sleeps the whole `ms` on the monotonic clock: the kit's profiler and thread dumps signal every thread, and a
 // signal ends sleep()/nanosleep() early (v00.07's status line came every few hundred ms instead of every 10 s,
 // and the watchdog's seconds ran ahead of the clock).
+void spin_report(char* out, size_t size);  // the PPU spin waits (below)
+
 void sleep_ms(long ms) {
     timespec until;
     clock_gettime(CLOCK_MONOTONIC, &until);
@@ -253,6 +264,293 @@ void* status_thread(void*) {
         char interp[400];
         spu_interp_report(interp, sizeof interp, 6);
         printf("[ps4] status: %s\n", interp);
+        char spin[320];
+        spin_report(spin, sizeof spin);
+        printf("[ps4] status: %s\n", spin);
+    }
+    return nullptr;
+}
+
+// The PPU's busy waits for SPU work (tools/spinwait_patch.py puts a call at each wait's retry label): a few quick
+// re-checks, then sched_yield (a ready thread of the same priority on this core runs: an SPU worker), then 50 us
+// sleeps (the core is free whatever the priority). A wait is one run of calls with no gap over 2 ms. The PS3's PPU
+// had a core of its own for these spins; here they took one from the SPU work they waited for (v00.08: ~35% of
+// the main thread's running time). GOWA_SPIN_YIELD=0: the plain spin.
+std::atomic<unsigned long long> g_spin_calls[4], g_spin_yields[4], g_spin_sleeps[4];
+int s_spin_on = -1;
+thread_local unsigned long long t_spin_last_us[4], t_spin_n[4];
+
+unsigned long long mono_us() {
+    timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (unsigned long long)ts.tv_sec * 1000000ull + (unsigned long long)ts.tv_nsec / 1000u;
+}
+
+}  // namespace
+
+extern "C" void ppu_spin_backoff(int site) {
+    if (__builtin_expect(s_spin_on < 0, 0)) {
+        const char* e = getenv("GOWA_SPIN_YIELD");
+        s_spin_on = !(e && e[0] == '0');
+    }
+    if (!s_spin_on) return;
+    const int k = site & 3;
+    g_spin_calls[k].fetch_add(1, std::memory_order_relaxed);
+    const unsigned long long now = mono_us();
+    if (now - t_spin_last_us[k] > 2000) t_spin_n[k] = 0;  // a new wait
+    t_spin_last_us[k] = now;
+    const unsigned long long n = ++t_spin_n[k];
+    if (n <= 64) {  // a job about to finish: re-check at once
+        _mm_pause();
+        return;
+    }
+    if (n <= 64 + 32) {
+        g_spin_yields[k].fetch_add(1, std::memory_order_relaxed);
+        sched_yield();
+        return;
+    }
+    g_spin_sleeps[k].fetch_add(1, std::memory_order_relaxed);
+    const timespec ts = {0, 50000};
+    nanosleep(&ts, nullptr);
+    t_spin_last_us[k] = mono_us();  // the sleep is part of the same wait
+}
+
+namespace {
+
+// "PPU spin waits: site 0 N calls (Y yields, S sleeps), ..." since the last call (the status line)
+void spin_report(char* out, size_t size) {
+    static unsigned long long last[4][3];
+    int n = snprintf(out, size, "PPU spin waits (GOWA_SPIN_YIELD):");
+    for (int k = 0; k < 2 && n > 0 && (size_t)n < size; k++) {
+        const unsigned long long c = g_spin_calls[k].load(), y = g_spin_yields[k].load(), sl = g_spin_sleeps[k].load();
+        n += snprintf(out + n, size - (size_t)n, " site %d %llu calls (%llu yields, %llu sleeps)%s", k, c - last[k][0],
+                      y - last[k][1], sl - last[k][2], k ? "" : ",");
+        last[k][0] = c;
+        last[k][1] = y;
+        last[k][2] = sl;
+    }
+}
+
+// --- The lab ---------------------------------------------------------------------------------------------------
+// A TCP port (GOWA_LAB_PORT, 9334; 0: off) for the PC's scripts/gowa-lab.py, one client at a time. A command is a
+// line; the answer is text lines and ends with a line "."; a file comes as "file <name> <size>" and the bytes.
+//   stats           frames shown and the game's flips over the next second, then the latest status, fps, perf,
+//                   pacing, flush and hitch lines from the log
+//   log [n]         the log's last n lines (80)
+//   threads         the kernel's view of every thread (two looks 500 ms apart: running, ready, asleep in what)
+//   profile on|off  the kit's hot-spot profiler (profile.log every 10 s); "profile" alone: its latest window
+//   shot            the next frame: the surface the game presented and what the screen shows (two .ppm files)
+// The lab's thread touches neither the game's state nor its locks; a shot is the renderer's own frame dump.
+
+void lab_send(int fd, const void* data, size_t n) {
+    const char* p = static_cast<const char*>(data);
+    while (n) {
+        const ssize_t w = send(fd, p, n, 0);
+        if (w <= 0) return;
+        p += w;
+        n -= (size_t)w;
+    }
+}
+void lab_say(int fd, const char* text) { lab_send(fd, text, strlen(text)); }
+
+// The last `want` lines of a file whose lines pass `keep` (null: all), oldest first
+void lab_tail(int fd, const char* path, int want, bool (*keep)(const char*)) {
+    const int f = open(path, O_RDONLY);
+    if (f < 0) {
+        lab_say(fd, "(no log)\n");
+        return;
+    }
+    struct stat st;
+    fstat(f, &st);
+    const size_t span = 512 * 1024;
+    const off_t from = st.st_size > (off_t)span ? st.st_size - (off_t)span : 0;
+    char* buf = static_cast<char*>(malloc(span + 1));
+    if (!buf) {
+        close(f);
+        return;
+    }
+    const ssize_t got = pread(f, buf, span, from);
+    close(f);
+    if (got <= 0) {
+        free(buf);
+        return;
+    }
+    buf[got] = 0;
+    // walk back from the end, collecting line starts that pass
+    const char* starts[400];
+    int count = 0;
+    char* end = buf + got;
+    for (char* p = end; p > buf && count < want && count < 400;) {
+        char* q = p - 1;
+        while (q > buf && q[-1] != '\n') q--;
+        if (q >= p) break;
+        const char saved = *(p - 1);
+        if (saved == '\n') *(p - 1) = 0;
+        if (!keep || keep(q)) starts[count++] = q;
+        if (saved == '\n') *(p - 1) = '\n';
+        p = q;
+    }
+    for (int i = count - 1; i >= 0; i--) {
+        const char* q = starts[i];
+        const char* nl = strchr(q, '\n');
+        lab_send(fd, q, nl ? (size_t)(nl - q) + 1 : strlen(q));
+    }
+    free(buf);
+}
+
+bool keep_perf(const char* line) {
+    static const char* const tags[] = {"[ps4] status:", "[fps]", "[perf]", "[pace2]", "[flush]", "[hitch]", "[guard]",
+                                       "[occl] window", "[walk]", "[spurs]", "[floor-zero] 5s", "[pso-hold]", nullptr};
+    for (int i = 0; tags[i]; i++)
+        if (!strncmp(line, tags[i], strlen(tags[i]))) return true;
+    return false;
+}
+
+extern "C" uint32_t cellGcm_flip_request_count(void);  // ps3kit libs/video/cellGcmSys.c: the game's flips
+extern "C" int rsx_live_draw_request_shot(void);         // ps3kit libs/video/rsx_live_draw.c
+
+void lab_stats(int fd) {
+    char line[320];
+#if defined(PS3RECOMP_VKD3D)
+    ps4_d3d12_present_stats_t a, b;
+    ps4_d3d12_present_stats(&a);
+    const uint32_t f0 = cellGcm_flip_request_count();
+    const unsigned long long t0 = mono_us();
+    sleep_ms(1000);
+    ps4_d3d12_present_stats(&b);
+    const uint32_t f1 = cellGcm_flip_request_count();
+    const double secs = (double)(mono_us() - t0) / 1e6;
+    snprintf(line, sizeof line, "now: %.1f frames shown/s, %.1f game flips/s (over %.2f s); %llu shown, %llu dropped in all\n",
+             (double)(b.presents - a.presents) / secs, (double)(f1 - f0) / secs, secs, b.presents, b.dropped);
+    lab_say(fd, line);
+#endif
+    char spin[320];
+    spin_report(spin, sizeof spin);
+    lab_say(fd, spin);
+    lab_say(fd, "\n");
+    lab_tail(fd, "/data/GOWA/logs/gowa.log", 40, keep_perf);
+}
+
+void lab_profile(int fd, const char* arg) {
+    if (!strncmp(arg, "on", 2)) {
+        ps4_hot_profiler_set_enabled(1);
+        lab_say(fd, "profiler on (profile.log every 10 s)\n");
+    } else if (!strncmp(arg, "off", 3)) {
+        ps4_hot_profiler_set_enabled(0);
+        lab_say(fd, "profiler off\n");
+    } else {
+        lab_tail(fd, "/data/GOWA/profile.log", 160, nullptr);
+    }
+}
+
+// A file finished by another thread: its size the same for 300 ms (up to `wait_ms`)
+long long settled_size(const char* path, int wait_ms) {
+    long long last = -1;
+    int same = 0;
+    for (int t = 0; t < wait_ms; t += 100) {
+        struct stat st;
+        const long long size = stat(path, &st) == 0 ? (long long)st.st_size : -1;
+        if (size > 0 && size == last) {
+            if (++same >= 3) return size;
+        } else {
+            same = 0;
+        }
+        last = size;
+        sleep_ms(100);
+    }
+    return -1;
+}
+
+void lab_send_file(int fd, const char* path, const char* name) {
+    const long long size = settled_size(path, 15000);
+    if (size <= 0) {
+        char line[200];
+        snprintf(line, sizeof line, "(no %s)\n", name);
+        lab_say(fd, line);
+        return;
+    }
+    const int f = open(path, O_RDONLY);
+    if (f < 0) return;
+    char head[200];
+    snprintf(head, sizeof head, "file %s %lld\n", name, size);
+    lab_say(fd, head);
+    static char buf[256 * 1024];
+    long long left = size;
+    while (left > 0) {
+        const ssize_t r = read(f, buf, left < (long long)sizeof buf ? (size_t)left : sizeof buf);
+        if (r <= 0) break;
+        lab_send(fd, buf, (size_t)r);
+        left -= r;
+    }
+    close(f);
+    unlink(path);  // the console keeps none: the PC has it
+}
+
+void lab_shot(int fd) {
+    const int n = rsx_live_draw_request_shot();
+    if (n < 0) {
+        lab_say(fd, "(no frame dumps: LD_FRAME_DUMP is not set)\n");
+        return;
+    }
+    char game[160], window[160], gname[64], wname[64];
+    snprintf(window, sizeof window, "/data/GOWA/shots/frame_%06d_window.ppm", n);
+    snprintf(game, sizeof game, "/data/GOWA/shots/frame_%06d.ppm", n);
+    snprintf(wname, sizeof wname, "screen_%d.ppm", n);
+    snprintf(gname, sizeof gname, "game_%d.ppm", n);
+    lab_send_file(fd, window, wname);
+    lab_send_file(fd, game, gname);
+}
+
+void* lab_thread(void* arg) {
+    ps4_kit_name_thread("gowa lab");
+    const int port = (int)(intptr_t)arg;
+    const int ls = socket(AF_INET, SOCK_STREAM, 0);
+    if (ls < 0) return nullptr;
+    int one = 1;
+    setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    sockaddr_in addr;
+    memset(&addr, 0, sizeof addr);
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((uint16_t)port);
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    if (bind(ls, (sockaddr*)&addr, sizeof addr) != 0 || listen(ls, 1) != 0) {
+        printf("[lab] port %d: %s\n", port, strerror(errno));
+        close(ls);
+        return nullptr;
+    }
+    printf("[lab] listening on port %d (scripts/gowa-lab.py <console> stats|log|threads|profile|shot)\n", port);
+    for (;;) {
+        const int fd = accept(ls, nullptr, nullptr);
+        if (fd < 0) {
+            sleep_ms(100);
+            continue;
+        }
+#ifdef SO_NOSIGPIPE
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+#endif
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+        char cmd[256];
+        size_t len = 0;
+        for (;;) {
+            const ssize_t r = recv(fd, cmd + len, 1, 0);
+            if (r <= 0) break;
+            if (cmd[len] == '\n' || len + 1 >= sizeof cmd) {
+                cmd[len] = 0;
+                if (len && cmd[len - 1] == '\r') cmd[len - 1] = 0;
+                if (!strncmp(cmd, "stats", 5)) lab_stats(fd);
+                else if (!strncmp(cmd, "log", 3)) lab_tail(fd, "/data/GOWA/logs/gowa.log", cmd[3] ? atoi(cmd + 4) : 80, nullptr);
+                else if (!strncmp(cmd, "threads", 7)) ps4_kstate_report(fd, "lab", 500);
+                else if (!strncmp(cmd, "profile", 7)) lab_profile(fd, cmd[7] ? cmd + 8 : "");
+                else if (!strncmp(cmd, "shot", 4)) lab_shot(fd);
+                else if (!strncmp(cmd, "quit", 4)) break;
+                else lab_say(fd, "commands: stats, log [n], threads, profile [on|off], shot, quit\n");
+                lab_say(fd, ".\n");
+                len = 0;
+                continue;
+            }
+            len++;
+        }
+        close(fd);
     }
     return nullptr;
 }
@@ -352,6 +650,14 @@ extern "C" const char* ps4_app_startup(void) {
     pthread_t status, watchdog;
     if (pthread_create(&status, nullptr, status_thread, nullptr) == 0) pthread_detach(status);
     if (pthread_create(&watchdog, nullptr, watchdog_thread, nullptr) == 0) pthread_detach(watchdog);
+
+    // The lab (scripts/gowa-lab.py on the PC): stats, the log, the threads, the profiler, pictures. GOWA_LAB_PORT=0: off.
+    {
+        const char* lp = getenv("GOWA_LAB_PORT");
+        const int port = lp && *lp ? atoi(lp) : 9334;
+        pthread_t lab;
+        if (port > 0 && pthread_create(&lab, nullptr, lab_thread, (void*)(intptr_t)port) == 0) pthread_detach(lab);
+    }
 
     // The starvation guard (ps4-kit ps4_kstate.c): every 100 ms it reads the kernel's view of the threads,
     // and a thread that stood ready with no core and no CPU time for 200 ms runs at priority 500 until the

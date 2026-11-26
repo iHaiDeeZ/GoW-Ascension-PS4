@@ -185,6 +185,17 @@ static int s_ld_perf_on = -1, s_ld_perf_draw = 1; /* LD_PERF_OVERLAY: measured (
 static double s_ld_perf_native;                   /* the counter's target rate (LD_PERF_OVERLAY_FPS; 0: not set yet) */
 static volatile long s_ld_menu_shot_req;          /* LD_MENU_SCRIPT "shot": frame dumps asked for */
 static unsigned s_ld_menu_shot_n;
+/* An app's picture of the next frame (a port's lab server): LD_FRAME_DUMP's two files for it,
+ * <dir>/frame_<n>.ppm (the surface the game presented) and <dir>/frame_<n>_window.ppm (what the screen shows:
+ * the swap chain's buffer after scaling, SMAA and the overlays). Returns n, or -1 with no LD_FRAME_DUMP folder. */
+int rsx_live_draw_request_shot(void)
+{
+    const char* dir = getenv("LD_FRAME_DUMP");
+    if (!dir || !dir[0]) return -1;
+    const int n = (int)(2000000u + s_ld_menu_shot_n);
+    __atomic_store_n(&s_ld_menu_shot_req, 1, __ATOMIC_RELEASE);
+    return n;
+}
 
 #pragma comment(lib, "d3d12.lib")
 #pragma comment(lib, "dxgi.lib")
@@ -29027,6 +29038,9 @@ static u64 ld_dump_surface_ppm(const char* path, const surface_t* surface)
         FILE* f = g_ld_record_to ? g_ld_record_to : fopen(path, "wb");
         if (f) {
             fprintf(f, "P6\n%u %u\n255\n", width, height);
+            /* a row at a time (one fwrite each: a PS4 build's stdio takes a lock per call, and a pixel per
+             * call was 3.7 million of them for a 2560x1440 picture, on the walker's thread) */
+            u8* line = (u8*)malloc((size_t)width * 3u);
             for (u32 y = 0; y < height; y++) {
                 const u8* row = px + (SIZE_T)y * pitch;
                 for (u32 x = 0; x < width; x++) {
@@ -29035,9 +29049,12 @@ static u64 ld_dump_surface_ppm(const char* path, const surface_t* surface)
                     if (rgb[0] || rgb[1] || rgb[2])
                         nonblack++;
                     fingerprint = fnv1a(rgb, 3, fingerprint);
-                    fwrite(rgb, 1, 3, f);  /* RGBA->RGB */
+                    if (line) memcpy(line + (size_t)x * 3u, rgb, 3);
+                    else fwrite(rgb, 1, 3, f);  /* RGBA->RGB */
                 }
+                if (line) fwrite(line, 1, (size_t)width * 3u, f);
             }
+            free(line);
             if (f != g_ld_record_to) {
                 fclose(f);
                 fprintf(stderr, "[live-draw] wrote %s\n", path);
