@@ -849,6 +849,7 @@ static void spu_async_run(spu_async_job* j)
 
 #ifdef _WIN32
 static DWORD WINAPI spu_async_thread(LPVOID p) {
+    ps3_host_thread_name("SPU task");
     /* Reserve handler headroom so a stack overflow in lifted SPU code (e.g. a
      * runaway brsl recursion) can actually reach the STACKOVERFLOW reporter
      * instead of killing the process silently with 0x80000001. */
@@ -867,7 +868,7 @@ static DWORD WINAPI spu_async_thread(LPVOID p) {
     return 0;
 }
 #else
-static void* spu_async_thread(void* p) { spu_async_run((spu_async_job*)p); return NULL; }
+static void* spu_async_thread(void* p) { ps3_host_thread_name("SPU task"); spu_async_run((spu_async_job*)p); return NULL; }
 #endif
 
 #include "spu_stask.inc"   /* stask: ST_FPC / ST_POOL / ST_API_SPIN (all off by default) */

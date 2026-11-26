@@ -2124,8 +2124,18 @@ DWORD host_ppu_main_thread_id(void) { return s_ppu_main_tid; }
 void host_qos_init(void) {}
 void host_pin_thread(enum host_role role, int index)
 {
-    (void)index;
     if (role == HOST_ROLE_PPU_MAIN) s_ppu_main_tid = GetCurrentThreadId();
+    /* the role as the thread's name (the PS4's kernel view and hang dumps) */
+    char n[24];
+    switch (role) {
+    case HOST_ROLE_PPU_MAIN:     snprintf(n, sizeof n, "P1 main (PPU)"); break;
+    case HOST_ROLE_WALKER:       snprintf(n, sizeof n, "rsx walker"); break;
+    case HOST_ROLE_SPU:          snprintf(n, sizeof n, "SPU worker %d", index); break;
+    case HOST_ROLE_SPURS_KERNEL: snprintf(n, sizeof n, "SPURS kernel"); break;
+    case HOST_ROLE_AUDIO:        snprintf(n, sizeof n, "cellAudio mix"); break;
+    default: return;
+    }
+    ps3_host_thread_name(n);
 }
 int  host_pin_self_exclusive(void) { return 0; }
 int  host_small_cpu(void) { return 0; }

@@ -1491,6 +1491,7 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
 #else
 static void* audio_mix_thread_func(void* arg)
 {
+    { extern void ps3_host_thread_name(const char*); ps3_host_thread_name("cellAudio mix"); }
     (void)arg;
     printf("[cellAudio] Mixing thread started\n");
 

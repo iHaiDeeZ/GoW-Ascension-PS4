@@ -183,6 +183,8 @@ static void* ppu_host_thread_proc(void* param)
     fprintf(stderr, "[THREAD %llu] host thread started, entry=0x%08llX hosttid=%lu\n",
             (unsigned long long)info->ctx.thread_id,
             (unsigned long long)info->entry_addr, (unsigned long)GetCurrentThreadId());
+    { char n[40]; snprintf(n, sizeof n, "P%llu %s", (unsigned long long)info->ctx.thread_id, info->name);
+      ps3_host_thread_name(n); }
 
     /* Invoke the recompiled entry point */
     if (g_ppu_thread_entry_trampoline) {

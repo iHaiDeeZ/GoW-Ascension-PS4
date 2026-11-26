@@ -26,6 +26,7 @@
  * instead of inventing a second one.
  */
 
+#include "../platform/win32_compat.h"   /* ps3_host_thread_name */
 #include "spu_raw.h"
 #include "spu_context.h"
 #include "spu_workload.h"
@@ -232,6 +233,7 @@ void spu_raw_note_image(uint32_t src_ea, uint32_t entry)
 #ifdef _WIN32
 static DWORD WINAPI raw_spu_thread(LPVOID arg)
 {
+    ps3_host_thread_name("raw SPU");
     raw_spu* s = (raw_spu*)arg;
     spu_context* c = s->ctx;
 

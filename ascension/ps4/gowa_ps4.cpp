@@ -174,6 +174,10 @@ extern "C" uint64_t ps4_vm_committed_bytes(void);  // ps3kit runtime/platform/ps
 // Every GOWA_STATUS_SECONDS (10; 0: never) a line with memory (direct, flexible, the heap, the guest's), the
 // host stacks, the shaders' sources and the frames shown; the heap's empty overflow heaps go back meanwhile.
 void* status_thread(void*) {
+    ps4_kit_name_thread("gowa status");
+    // above the game's threads (they're 640..767): a busy frame doesn't hold the line back. Its printf may
+    // still wait for the stdio lock; the starvation guard raises a starved holder of it.
+    ps4_kit_set_thread_priority(300);
     const char* e = getenv("GOWA_STATUS_SECONDS");
     const int every = e && *e ? atoi(e) : 10;
     if (every <= 0) return nullptr;
@@ -207,18 +211,36 @@ void* status_thread(void*) {
                           p.presents, p.dropped);
 #endif
         printf("%s\n", line);
+        // which threads had the cores (the starvation guard's looks, every 100 ms) and which it raised
+        char cores[560];
+        ps4_guard_report(cores, sizeof cores, 10);
+        if (cores[0]) printf("[ps4] status: %s\n", cores);
     }
     return nullptr;
 }
 
-// A game that shows no frame for GOWA_HANG_SECONDS (20; 0: never) after its first one: every thread's stack,
-// and which of them is inside the heap or the stdio lock, into /data/GOWA/hang.log (the kit's dump: signals
-// and plain writes, no stdio and no heap, so a game stuck on either still gets one); a second dump a minute
-// later if it still stands. v00.04 stopped at frame 979 with every thread's log lines, this one's included.
+// A game that shows no frame for GOWA_HANG_SECONDS (10; 0: never) after its first one: into
+// /data/GOWA/hang.log the kernel's view of every thread twice a second apart (running, ready with no core,
+// asleep in what; ps4-kit ps4_kstate.c), then every thread's stack (signals), and a second report a
+// minute later if it still stands. This thread runs at priority 256, above every other, and touches
+// neither the heap nor stdio's lock: v00.05 froze with every thread silent and its watchdog (at the
+// default 700, and formatting with snprintf, which then took the stdio lock) never wrote a word.
+void write_fd(int fd, const char* text) {
+    size_t n = strlen(text);
+    while (n) {
+        const ssize_t w = write(fd, text, n);
+        if (w <= 0) return;
+        text += w;
+        n -= (size_t)w;
+    }
+}
+
 void* watchdog_thread(void*) {
 #if defined(PS3RECOMP_VKD3D)
+    ps4_kit_name_thread("gowa watchdog");
+    ps4_kit_set_thread_priority(256);
     const char* e = getenv("GOWA_HANG_SECONDS");
-    const int limit = e && *e ? atoi(e) : 20;
+    const int limit = e && *e ? atoi(e) : 10;
     if (limit <= 0) return nullptr;
     unsigned long long last = 0;
     int still = 0, dumps = 0;
@@ -241,13 +263,29 @@ void* watchdog_thread(void*) {
             off_t at = 0;
             sceKernelAvailableFlexibleMemorySize(&flexible);
             sceKernelAvailableDirectMemorySize(0, (off_t)sceKernelGetDirectMemorySize(), 16384, &at, &direct);
-            char reason[200];
+            char reason[240];
             snprintf(reason, sizeof reason,
                      "no frame for %d s (after frame %llu); direct largest free %zu MiB, flexible free %zu MiB, "
                      "guest %llu MiB",
                      still, seen, direct >> 20, flexible >> 20,
                      (unsigned long long)(ps4_vm_committed_bytes() >> 20));
+            char line[320];
+            snprintf(line, sizeof line, "[ps4] watchdog: %s: the threads into hang.log\n", reason);
+            write_fd(1, line);
+            const int fd = open("/data/GOWA/hang.log", O_WRONLY | O_CREAT | O_APPEND, 0666);
+            if (fd >= 0) {
+                ps4_kstate_report(fd, reason, 1000);
+                char cores[560];
+                ps4_guard_report(cores, sizeof cores, 16);
+                if (cores[0]) {
+                    write_fd(fd, "== the starvation guard since the last status line: ");
+                    write_fd(fd, cores);
+                    write_fd(fd, "\n");
+                }
+                close(fd);
+            }
             ps4_dump_thread_stacks("/data/GOWA/hang.log", reason);
+            write_fd(1, "[ps4] watchdog: hang.log written\n");
             dumps++;
         }
     }
@@ -276,6 +314,24 @@ extern "C" const char* ps4_app_startup(void) {
     pthread_t status, watchdog;
     if (pthread_create(&status, nullptr, status_thread, nullptr) == 0) pthread_detach(status);
     if (pthread_create(&watchdog, nullptr, watchdog_thread, nullptr) == 0) pthread_detach(watchdog);
+
+    // The starvation guard (ps4-kit ps4_kstate.c): every 100 ms it reads the kernel's view of the threads,
+    // and a thread that stood ready with no core and no CPU time for 200 ms runs at priority 500 until the
+    // next look - what Windows' time slices and starvation boost gave the game's busy waits, which the PS4
+    // has neither of: v00.04 and v00.05 froze with a thread starved behind spinning ones. GOWA_GUARD=0: off;
+    // GOWA_GUARD_MS, GOWA_GUARD_STARVE_MS, GOWA_GUARD_PRIO. Its lines ("[guard] ...") go into the log.
+    {
+        const char* g = getenv("GOWA_GUARD");
+        if (!(g && g[0] == '0')) {
+            const char* ms = getenv("GOWA_GUARD_MS");
+            const char* starve = getenv("GOWA_GUARD_STARVE_MS");
+            const char* prio = getenv("GOWA_GUARD_PRIO");
+            ps4_kit_start_starvation_guard(ms && *ms ? atoi(ms) : 100, starve && *starve ? atoi(starve) : 200,
+                                           prio && *prio ? atoi(prio) : 500, 1);
+        } else {
+            printf("[ps4] starvation guard off (GOWA_GUARD=0)\n");
+        }
+    }
 
     for (const char* elf : kElfs) {
         if (exists(elf)) {

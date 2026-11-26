@@ -5,6 +5,7 @@
 #ifndef _DEFAULT_SOURCE
 #define _DEFAULT_SOURCE /* tm_gmtoff on glibc */
 #endif
+#include "../platform/win32_compat.h"   /* ps3_host_thread_name */
 #include "sys_timer.h"
 #include <time.h>
 #include "sys_event.h"
@@ -640,6 +641,7 @@ static void timer_send_event(sys_timer_info* t);
 #ifdef _WIN32
 static DWORD WINAPI timer_thread_proc(LPVOID param)
 {
+    ps3_host_thread_name("sys_timer");
     sys_timer_info* t = (sys_timer_info*)param;
 
     while (t->running) {
@@ -661,6 +663,7 @@ static DWORD WINAPI timer_thread_proc(LPVOID param)
 #else
 static void* timer_thread_proc(void* param)
 {
+    ps3_host_thread_name("sys_timer");
     sys_timer_info* t = (sys_timer_info*)param;
 
     pthread_mutex_lock(&t->mtx);

@@ -3667,6 +3667,7 @@ static int ld_vx_claim_run(u8** scratch, u64* cap)
 
 static DWORD WINAPI ld_vx_worker(LPVOID arg)
 {
+    ps3_host_thread_name("vx worker");
     (void)arg;
     u8* scratch = NULL; u64 cap = 0;
     u32 idle = 0;
@@ -9699,6 +9700,7 @@ static void ld_ready_write(u64* keys, u32 n);
 static int ld_dq_busy(void);   /* LD_PSO_RT_FREE: requests the builders have not finished */
 static DWORD WINAPI ld_pso_saver_thread(void* arg)
 {
+    ps3_host_thread_name("pso saver");
     const ULONGLONG every_ms = (ULONGLONG)(uintptr_t)arg;
     ULONGLONG dirty_since = 0;
     for (;;) {
@@ -10540,6 +10542,7 @@ static void ld_job_slow(void)
 }
 static DWORD WINAPI ld_warm_thread(void* arg)
 {
+    ps3_host_thread_name("pso warm");
     const int first = (uintptr_t)arg == 1;
     t_ld_lowprio = !first;
     t_ld_sel_peek = 1;   /* STRICT-SEL: the warm-up never decides the run's mode */
@@ -11058,6 +11061,7 @@ static int ld_sel_slack(void)
 static volatile LONG64 s_sel_wait_ms;   /* the migrator threads' time waiting for slack */
 static DWORD WINAPI ld_sel_mig_thread(void* arg)
 {
+    ps3_host_thread_name("pso migrate");
     (void)arg;
     t_ld_lowprio = 1; t_ld_sel_peek = 1; t_ld_sel_force = 2; t_ld_sel_mig = 1;
     for (;;) {
@@ -11622,6 +11626,7 @@ static int ld_pso_split_on(void)
 }
 static DWORD WINAPI ld_split_thread(void* arg)
 {
+    ps3_host_thread_name("pso split");
     (void)arg;
     for (;;) {
         AcquireSRWLockExclusive(&s_sp.lock);
@@ -12018,6 +12023,7 @@ static int ld_uber_fast_on(void)
 static ID3DBlob* s_ub_fast_vs;   /* UBER3 FAST: the warm-up vertex shader, while the fast shaders are being made */
 static DWORD WINAPI ld_uber_fast_compile(void* arg)   /* UBER3 FAST: one fast shader: DXC, then one throw-away pipeline */
 {
+    ps3_host_thread_name("pso uber fast");
     const int c = (int)(INT_PTR)arg;
     const char* text = rsx_fp_uber_fast_hlsl(c);
     ID3DBlob* err = NULL; ID3DBlob* ps = NULL;
@@ -12049,6 +12055,7 @@ static DWORD WINAPI ld_uber_fast_compile(void* arg)   /* UBER3 FAST: one fast sh
 static void ld_ubv_load_list(void);   /* UBER3 VS: below */
 static DWORD WINAPI ld_uber_init_thread(void* arg)
 {
+    ps3_host_thread_name("pso uber init");
     (void)arg;
     const u64 t0 = ps3_qpc_us();
     int ok = ld_dxc_on();
@@ -12269,6 +12276,7 @@ static int ld_ubv_wait(void)
 }
 static DWORD WINAPI ld_ubv_compile(void* arg)
 {
+    ps3_host_thread_name("pso ubv");
     ld_ubv_class* k = &s_ubv.c[(INT_PTR)arg];
     while (s_ub.ps_state == 1) { LONG v = 1; WaitOnAddress((volatile VOID*)&s_ub.ps_state, &v, sizeof v, 50); }
     char* text = (char*)malloc(96u * 1024u);
@@ -12481,6 +12489,7 @@ static ld_uber_job* ld_uber_take(int wait)
 }
 static DWORD WINAPI ld_uber_thread(void* arg)
 {
+    ps3_host_thread_name("pso uber");
     (void)arg;
     for (;;) {
         ld_uber_job* j = ld_uber_take(1);
@@ -13915,6 +13924,7 @@ static unsigned long long ld_pso_now_us(void)
 
 static DWORD WINAPI ld_pso_worker(void* arg)
 {
+    ps3_host_thread_name("pso worker");
     (void)arg;
     for (;;) {
         AcquireSRWLockExclusive(&s_psoq.lock);
@@ -14227,6 +14237,7 @@ static void ld_dq_finish(LONG p, ld_pso_job* job, ID3D12PipelineState* pso)
 }
 static DWORD WINAPI ld_pso_dworker(void* arg)
 {
+    ps3_host_thread_name("pso dworker");
     (void)arg;
     for (;;) {
         InterlockedIncrement(&s_dq.idle);
@@ -14712,6 +14723,7 @@ static void ld_fd_submitted(u64 v)
 typedef struct { ld_pso_job* job; int dup; } ld_fd_one_t;
 static DWORD WINAPI ld_fd_one(void* arg)
 {
+    ps3_host_thread_name("pso one");
     ld_fd_one_t* o = (ld_fd_one_t*)arg;
     ld_pso_job* job = o->job;
     const u32 slot = job->slot;
@@ -14839,6 +14851,7 @@ static long ld_fd_helpers_n(void)
 }
 static DWORD WINAPI ld_fd_helper(void* arg)
 {
+    ps3_host_thread_name("pso helper");
     (void)arg;
     for (;;) {
         WaitForSingleObject(s_fd_help_ev, INFINITE);
@@ -15569,6 +15582,7 @@ static void ld_eq_variants(ld_eq_t* e)
 static struct { u32 q[LD_EQ_BQ]; volatile LONG head, tail; HANDLE ev; int state; } s_eqb;
 static DWORD WINAPI ld_eq_builder(void* arg)
 {
+    ps3_host_thread_name("pso eq");
     (void)arg;
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
     t_ld_lowprio = 1;   /* never waited for (LD_PSO_ONE_COMPILE) */

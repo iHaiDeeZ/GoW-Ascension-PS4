@@ -709,6 +709,7 @@ static DWORD WINAPI spu_exec_thread_proc(LPVOID arg)
 static void* spu_exec_thread_proc(void* arg)
 #endif
 {
+    ps3_host_thread_name("SPU thread");
 #ifdef _WIN32
     { ULONG g = 256 * 1024; SetThreadStackGuarantee(&g); }  /* let SO reach the reporter */
 #endif
@@ -748,6 +749,7 @@ static DWORD WINAPI spu_fallback_thread_proc(LPVOID arg)
 static void* spu_fallback_thread_proc(void* arg)
 #endif
 {
+    ps3_host_thread_name("SPU thread");
 #ifdef _WIN32
     { ULONG g = 256 * 1024; SetThreadStackGuarantee(&g); }  /* let SO reach the reporter */
 #endif

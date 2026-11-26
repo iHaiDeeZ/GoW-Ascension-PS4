@@ -1064,6 +1064,18 @@ LONG SetThreadDescription(HANDLE h, PCWSTR description)
     return 0;   /* S_OK */
 }
 
+#if defined(__ORBIS__)
+extern void ps4_kit_name_thread(const char* name) __attribute__((weak));   /* ps4-kit ps4_kstate.c */
+#endif
+void ps3_host_thread_name(const char* name)
+{
+#if defined(__ORBIS__)
+    if (ps4_kit_name_thread && name) ps4_kit_name_thread(name);
+#else
+    (void)name;
+#endif
+}
+
 BOOL  SetPriorityClass(HANDLE process, DWORD cls) { (void)process; (void)cls; return TRUE; }
 DWORD GetPriorityClass(HANDLE process)            { (void)process; return NORMAL_PRIORITY_CLASS; }
 
