@@ -102,6 +102,12 @@ __attribute__((constructor(200))) void gowa_early() {
     make_dir("/data/GOWA/hdd1");
     open_log();
     load_env_file("/data/GOWA/env.txt");
+    // Relative paths (the trophy cache's gamedata/..., the renderer's caches) under the app's folder: the
+    // working directory was the read-only package's, and v00.02's trophy cache writes failed there.
+    if (chdir(kData) != 0) printf("[ps4] chdir %s: %s\n", kData, strerror(errno));
+    // The D3D12 renderer is the Windows build's: its cache and dump paths are spelt with '\' (the shader
+    // cache's scratch\rsx_shader_cache_v2\...), fopen'd as well. The kit reads '\' as '/' in every path.
+    ps4_kit_set_windows_paths(nullptr);
 
     // Host stacks. ps3recomp gives every PPU and SPU thread 256 MiB (each guest call is a host call),
     // which Windows reserves and commits as it grows; the PS4 maps a stack whole, from the ~290 MiB of
@@ -111,6 +117,11 @@ __attribute__((constructor(200))) void gowa_early() {
     // comes from the heap (direct memory too), leaving flexible memory to the system's libraries.
     ps4_kit_set_lazy_thread_stacks(16u << 20, 1u << 20);
     ps4_kit_set_thread_stacks_from_heap(1);
+
+    // The renderer's defaults for this console (before the title's: set_default keeps the first value).
+    // Its decoded-texture cache is sized for a PC's graphics card (1024 MB); here it shares the ~4.5 GiB
+    // of direct memory with the guest's memory, the heap and the renderer's 450 MB of upload buffers.
+    set_default("LD_TEX_CACHE_MB", "512");
 }
 
 }  // namespace

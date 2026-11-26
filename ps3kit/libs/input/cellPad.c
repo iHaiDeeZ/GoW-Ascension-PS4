@@ -1286,14 +1286,18 @@ static void pad_poll_backend(void)
       else if (!s_host_state[0].connected) s_host_state[0] = kb;   /* connected=1 even unfocused, as before */
       if (!merge && !kb_on && !s_host_state[0].connected) s_host_state[0].connected = 1; }
 #endif
-#ifdef _WIN32
+#if defined(_WIN32) || defined(PS3RECOMP_VKD3D)
     { extern volatile long g_pad_menu_block;   /* in-game menu open: the movie skip's presses would move its cursor */
       if (g_pad_menu_block) return; }
 #endif
     pad_movie_skip();
 }
 
-#ifdef _WIN32
+#if defined(_WIN32) || defined(PS3RECOMP_VKD3D)   /* the renderer's in-game menu: Windows, the PS4 */
+#if !defined(_WIN32)
+#include "../../runtime/platform/win32_compat.h"   /* GetTickCount64 */
+static int pad_host_window_focused(void) { return 1; }   /* the PS4: the game is the screen */
+#endif
 #include "cellPad_menu.h"   /* in-game settings menu: neutral pad while its panel is open, SELECT hold */
 #endif
 
@@ -1757,7 +1761,7 @@ emit:
             else                        s_data_fresh[port_no] = 0;
         }
     }
-#ifdef _WIN32
+#if defined(_WIN32) || defined(PS3RECOMP_VKD3D)
     if (port_no == 0 && g_pad_menu_enabled) pad_menu_gate(data);   /* in-game menu (cellPad_menu.h) */
 #endif
     {

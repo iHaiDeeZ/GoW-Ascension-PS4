@@ -1714,6 +1714,7 @@ uint64_t spu_fnrec_image_hash(int image)
 __thread const spu_iojrn_ops* t_spu_iojrn;   /* never set: no I/O journal */
 const spu_iojrn_rt* g_spu_iojrn_rt;
 void (*g_gpu_edge_hook)(spu_fn_desc* d, spu_context* ctx, int m, void (*run)(spu_fn_desc*, spu_context*, int));
+volatile long long g_spu_skip_calls;   /* the renderer's [spu-skip] line reads it (no skipping here) */
 static struct { int image; uint32_t addr; spu_fn_t fn; } s_natives[512];
 static int s_nnatives;
 static struct { int image; uint64_t hash; } s_imgs[256];

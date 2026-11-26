@@ -1214,10 +1214,29 @@ static inline DWORD GetEnvironmentVariableA(LPCSTR name, LPSTR buf, DWORD size)
  * here, so a Win32-spelt "scratch\\dump" makes one oddly named directory rather
  * than two nested ones. Translating would guess at which backslashes were meant
  * as separators in a name that is allowed to contain them; the call site is
- * what has to spell the path portably. */
+ * what has to spell the path portably.
+ * The exception is the PS4 (__ORBIS__), where the whole D3D12 renderer of the
+ * Windows build runs and spells its cache paths with '\\', and no file name on
+ * the console's file systems has one: there every file call of this shim
+ * (ps3_win_path) reads '\\' as '/'. */
+#if defined(__ORBIS__)
+static inline const char* ps3_win_path(const char* in, char* buf, size_t cap)
+{
+    size_t i = 0;
+    if (!in) return NULL;
+    for (; in[i] && i + 1 < cap; i++) buf[i] = in[i] == '\\' ? '/' : in[i];
+    buf[i] = 0;
+    return buf;
+}
+#else
+static inline const char* ps3_win_path(const char* in, char* buf, size_t cap)
+{ (void)buf; (void)cap; return in; }
+#endif
 static inline BOOL CreateDirectoryA(LPCSTR path, void* security_attributes)
 {
     (void)security_attributes;
+    char buf[4096];
+    path = ps3_win_path(path, buf, sizeof buf);
     if (!path) { SetLastError(ERROR_INVALID_PARAMETER); return FALSE; }
     if (mkdir(path, 0777) == 0) return TRUE;
     switch (errno) {
@@ -1272,6 +1291,203 @@ typedef struct {
 static inline BOOL SetProcessInformation(HANDLE process, PROCESS_INFORMATION_CLASS cls,
                                          LPVOID info, DWORD size)
 { (void)process; (void)cls; (void)info; (void)size; return TRUE; }
+
+/* ---------------------------------------------------------------------------
+ * Files: CreateFile & co. over POSIX descriptors, for the live renderer's
+ * caches (the pipeline library, shader caches, texture packs). Paths may use
+ * '\\' (read as '/'). A file HANDLE is the shim's object (CloseHandle closes
+ * it); FindFirstFile's too (FindClose).
+ * -----------------------------------------------------------------------*/
+typedef intptr_t INT_PTR;
+typedef void*    HMODULE;
+typedef void   (*FARPROC)(void);
+
+#define GENERIC_READ               0x80000000u
+#define GENERIC_WRITE              0x40000000u
+#define FILE_SHARE_READ            0x00000001u
+#define FILE_SHARE_WRITE           0x00000002u
+#define FILE_SHARE_DELETE          0x00000004u
+#define CREATE_NEW                 1u
+#define CREATE_ALWAYS              2u
+#define OPEN_EXISTING              3u
+#define OPEN_ALWAYS                4u
+#define TRUNCATE_EXISTING          5u
+#define FILE_ATTRIBUTE_READONLY    0x00000001u
+#define FILE_FLAG_SEQUENTIAL_SCAN  0x08000000u
+#define FILE_FLAG_WRITE_THROUGH    0x80000000u
+#define FILE_BEGIN                 0u
+#define FILE_CURRENT               1u
+#define FILE_END                   2u
+#define MOVEFILE_REPLACE_EXISTING  0x00000001u
+#define MOVEFILE_COPY_ALLOWED      0x00000002u
+#define MOVEFILE_WRITE_THROUGH     0x00000008u
+#define WRITE_WATCH_FLAG_RESET     0x00000001u
+#ifndef ERROR_SUCCESS
+#  define ERROR_SUCCESS            0
+#endif
+
+typedef enum { GetFileExInfoStandard, GetFileExMaxInfoLevel } GET_FILEEX_INFO_LEVELS;
+typedef struct {
+    DWORD    dwFileAttributes;
+    FILETIME ftCreationTime, ftLastAccessTime, ftLastWriteTime;
+    DWORD    nFileSizeHigh, nFileSizeLow;
+} WIN32_FILE_ATTRIBUTE_DATA;
+typedef struct {
+    DWORD    dwFileAttributes;
+    FILETIME ftCreationTime, ftLastAccessTime, ftLastWriteTime;
+    DWORD    nFileSizeHigh, nFileSizeLow, dwReserved0, dwReserved1;
+    CHAR     cFileName[MAX_PATH];
+    CHAR     cAlternateFileName[14];
+} WIN32_FIND_DATAA;
+
+HANDLE CreateFileA(LPCSTR path, DWORD access, DWORD share, void* security, DWORD disposition,
+                   DWORD flags, HANDLE template_file);
+BOOL   ReadFile(HANDLE file, LPVOID buffer, DWORD bytes, DWORD* done, void* overlapped);
+BOOL   WriteFile(HANDLE file, LPCVOID buffer, DWORD bytes, DWORD* done, void* overlapped);
+BOOL   SetFilePointerEx(HANDLE file, LARGE_INTEGER distance, LARGE_INTEGER* position, DWORD method);
+BOOL   SetEndOfFile(HANDLE file);
+BOOL   GetFileSizeEx(HANDLE file, LARGE_INTEGER* size);
+BOOL   FlushFileBuffers(HANDLE file);
+BOOL   DeleteFileA(LPCSTR path);
+BOOL   MoveFileExA(LPCSTR from, LPCSTR to, DWORD flags);
+BOOL   GetFileAttributesExA(LPCSTR path, GET_FILEEX_INFO_LEVELS level, LPVOID info);
+HANDLE FindFirstFileA(LPCSTR pattern, WIN32_FIND_DATAA* data);
+BOOL   FindNextFileA(HANDLE find, WIN32_FIND_DATAA* data);
+BOOL   FindClose(HANDLE find);
+
+/* No DLLs: LoadLibraryA finds nothing (callers take their no-DLL path).
+ * (GetModuleHandleA / GetModuleFileNameA/W: win32_backtrace.h, from dladdr.) */
+HMODULE LoadLibraryA(LPCSTR name);
+FARPROC GetProcAddress(HMODULE module, LPCSTR name);
+/* PF_* features this CPU has (PF_AVX2_INSTRUCTIONS_AVAILABLE = 40, ...). */
+BOOL    IsProcessorFeaturePresent(DWORD feature);
+/* No write-watched memory: always fails (callers hash or copy instead). */
+UINT    GetWriteWatch(DWORD flags, PVOID base, SIZE_T size, PVOID* addresses, ULONG_PTR* count,
+                      ULONG* granularity);
+UINT    ResetWriteWatch(PVOID base, SIZE_T size);
+
+/* ---------------------------------------------------------------------------
+ * Wide strings (wchar_t is 32-bit here; UTF-8 in and out, CP_ACP read as UTF-8)
+ * -----------------------------------------------------------------------*/
+typedef wchar_t WCHAR;
+#define CP_ACP  0u
+#define CP_UTF8 65001u
+int     MultiByteToWideChar(UINT codepage, DWORD flags, const char* src, int src_len, wchar_t* dst, int dst_len);
+int     WideCharToMultiByte(UINT codepage, DWORD flags, const wchar_t* src, int src_len, char* dst, int dst_len,
+                            const char* default_char, BOOL* used_default);
+FILE*   _wfopen(const wchar_t* path, const wchar_t* mode);
+BOOL    DeleteFileW(const wchar_t* path);
+BOOL    MoveFileExW(const wchar_t* from, const wchar_t* to, DWORD flags);
+DWORD   GetEnvironmentVariableW(const wchar_t* name, wchar_t* buffer, DWORD size);
+#define _snwprintf swprintf
+#define _wcsicmp   wcscasecmp
+#define _wcsnicmp  wcsncasecmp
+
+/* ---------------------------------------------------------------------------
+ * GDI text into 32-bit bitmaps (the live renderer's menu, credit and toast
+ * text). No fonts here yet: CreateCompatibleDC fails, and every caller takes
+ * its no-text path. The types and values are Windows' so they compile as is.
+ * -----------------------------------------------------------------------*/
+typedef void* HDC;
+typedef void* HFONT;
+typedef void* HBITMAP;
+typedef void* HGDIOBJ;
+typedef DWORD COLORREF;
+typedef struct tagSIZE { LONG cx; LONG cy; } SIZE;
+typedef struct tagBITMAPINFOHEADER {
+    DWORD biSize; LONG biWidth; LONG biHeight; WORD biPlanes; WORD biBitCount; DWORD biCompression;
+    DWORD biSizeImage; LONG biXPelsPerMeter; LONG biYPelsPerMeter; DWORD biClrUsed; DWORD biClrImportant;
+} BITMAPINFOHEADER;
+typedef struct tagRGBQUAD { BYTE rgbBlue, rgbGreen, rgbRed, rgbReserved; } RGBQUAD;
+typedef struct tagBITMAPINFO { BITMAPINFOHEADER bmiHeader; RGBQUAD bmiColors[1]; } BITMAPINFO;
+typedef struct tagTEXTMETRICW {
+    LONG tmHeight, tmAscent, tmDescent, tmInternalLeading, tmExternalLeading, tmAveCharWidth, tmMaxCharWidth,
+         tmWeight, tmOverhang, tmDigitizedAspectX, tmDigitizedAspectY;
+    WCHAR tmFirstChar, tmLastChar, tmDefaultChar, tmBreakChar;
+    BYTE tmItalic, tmUnderlined, tmStruckOut, tmPitchAndFamily, tmCharSet;
+} TEXTMETRICW;
+#define RGB(r, g, b) ((COLORREF)(((BYTE)(r)) | ((WORD)((BYTE)(g)) << 8) | (((DWORD)(BYTE)(b)) << 16)))
+#define FW_DONTCARE 0
+#define FW_NORMAL   400
+#define FW_MEDIUM   500
+#define FW_SEMIBOLD 600
+#define FW_BOLD     700
+#define FW_BLACK    900
+#define DEFAULT_CHARSET      1
+#define OUT_DEFAULT_PRECIS   0
+#define OUT_TT_PRECIS        4
+#define CLIP_DEFAULT_PRECIS  0
+#define DEFAULT_QUALITY      0
+#define ANTIALIASED_QUALITY  4
+#define CLEARTYPE_QUALITY    5
+#define DEFAULT_PITCH        0
+#define FF_DONTCARE          (0 << 4)
+#define FF_SWISS             (2 << 4)
+#define TRANSPARENT          1
+#define OPAQUE               2
+#define BI_RGB               0
+#define DIB_RGB_COLORS       0
+#define GGI_MARK_NONEXISTING_GLYPHS 0x0001
+#define FR_PRIVATE           0x10
+#define GDI_ERROR            0xFFFFFFFFu
+HDC      CreateCompatibleDC(HDC dc);
+BOOL     DeleteDC(HDC dc);
+HFONT    CreateFontW(int height, int width, int escapement, int orientation, int weight, DWORD italic,
+                     DWORD underline, DWORD strikeout, DWORD charset, DWORD out_precision, DWORD clip_precision,
+                     DWORD quality, DWORD pitch_and_family, const wchar_t* face);
+HGDIOBJ  SelectObject(HDC dc, HGDIOBJ object);
+BOOL     DeleteObject(HGDIOBJ object);
+BOOL     GetTextExtentPoint32W(HDC dc, const wchar_t* text, int count, SIZE* size);
+HBITMAP  CreateDIBSection(HDC dc, const BITMAPINFO* info, UINT usage, void** bits, HANDLE section, DWORD offset);
+int      SetBkMode(HDC dc, int mode);
+COLORREF SetTextColor(HDC dc, COLORREF color);
+BOOL     TextOutW(HDC dc, int x, int y, const wchar_t* text, int count);
+BOOL     GdiFlush(void);
+BOOL     GetTextMetricsW(HDC dc, TEXTMETRICW* metrics);
+int      GetTextFaceW(HDC dc, int count, wchar_t* face);
+DWORD    GetGlyphIndicesW(HDC dc, const wchar_t* text, int count, WORD* indices, DWORD flags);
+int      AddFontResourceExW(const wchar_t* name, DWORD flags, void* reserved);
+
+/* ---------------------------------------------------------------------------
+ * Windows and the keyboard: none here (the PC build's hotkeys and focus
+ * checks read "no key down", "no window"; a pad does what they do).
+ * -----------------------------------------------------------------------*/
+typedef void* HWND;
+#define VK_RETURN 0x0D
+#define VK_ESCAPE 0x1B
+#define VK_PRIOR  0x21
+#define VK_NEXT   0x22
+#define VK_LEFT   0x25
+#define VK_UP     0x26
+#define VK_RIGHT  0x27
+#define VK_DOWN   0x28
+#define VK_F1     0x70
+#define VK_F11    0x7A
+#define VK_F12    0x7B
+#define GA_PARENT    1
+#define GA_ROOT      2
+#define GA_ROOTOWNER 3
+static inline SHORT GetAsyncKeyState(int key) { (void)key; return 0; }
+static inline HWND GetForegroundWindow(void) { return NULL; }
+static inline HWND GetAncestor(HWND window, UINT flags) { (void)window; (void)flags; return NULL; }
+static inline DWORD GetWindowThreadProcessId(HWND window, DWORD* pid) { (void)window; if (pid) *pid = 0; return 0; }
+static inline BOOL SetProcessAffinityMask(HANDLE process, DWORD_PTR mask) { (void)process; (void)mask; return TRUE; }
+static inline FILE* _popen(const char* command, const char* mode) { (void)command; (void)mode; return NULL; }
+static inline int _pclose(FILE* f) { (void)f; return -1; }
+DWORD GetFullPathNameA(LPCSTR path, DWORD size, LPSTR out, LPSTR* file_part);
+DWORD GetFileAttributesW(const wchar_t* path);
+
+/* The MSVC runtime's names */
+void* _aligned_malloc(size_t size, size_t alignment);
+void  _aligned_free(void* p);
+static inline char* _strdup(const char* s) { return strdup(s); }
+#define _stricmp   strcasecmp
+#define _strnicmp  strncasecmp
+#define _strtoui64 strtoull
+#define _strtoi64  strtoll
+#define _atoi64    atoll
+#define _ftelli64  ftello
+#define _fseeki64  fseeko
 
 #ifdef __cplusplus
 } /* extern "C" */

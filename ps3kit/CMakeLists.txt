@@ -124,6 +124,15 @@ endif()
 # API for the PS4 backends (ps4_kit.h: thread priorities, the CPU clock).
 if(DEFINED PS4_KIT_DIR)
     target_include_directories(ps3recomp_runtime PRIVATE "${PS4_KIT_DIR}/runtime")
+    # The live renderer (libs/video/rsx_live_draw.c, D3D12) on vkd3d over RADV: PS3RECOMP_VKD3D, with
+    # ps4-kit's D3D headers for that file only (the game target links vkd3d: ps4_kit_link_vkd3d).
+    option(PS3RECOMP_VKD3D "PS4: the D3D12 live renderer through vkd3d (ps4-kit gpu/ps4_d3d12.h)" ON)
+    if(PS3RECOMP_VKD3D)
+        target_compile_definitions(ps3recomp_runtime PUBLIC PS3RECOMP_VKD3D)
+        set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_live_draw.c" APPEND PROPERTY
+                     INCLUDE_DIRECTORIES ${PS4_VKD3D_INCLUDE_DIRS} "${PS4_KIT_DIR}/gpu")
+        message(STATUS "  Live renderer: D3D12 through vkd3d (PS3RECOMP_VKD3D)")
+    endif()
 endif()
 
 # HLE modules include their own headers

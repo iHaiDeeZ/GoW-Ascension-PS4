@@ -8,8 +8,10 @@
  *   LD_TROPHY_POPUP=0      no popup (the trophies are still kept)
  *   LD_TROPHY_POPUP_S=<s>  how long one shows (default 4.5, 1..30) */
 #include "../network/np_trophy_data.h"
+#if !defined(PS3RECOMP_VKD3D)   /* the PS4 has no WIC: no icon picture (ld_toast_icon) */
 #include <wincodec.h>
 #pragma comment(lib, "ole32.lib")
+#endif
 
 #define SRV_TOAST (SRV_MENU + 1)
 typedef char ld_toast_slot_fits[(SRV_TOAST < SRV_CPU_HEAP_SLOTS) ? 1 : -1];
@@ -57,6 +59,10 @@ static unsigned ld_toast_grade_rgb(char g)
 /* the trophy's PNG -> BGRA straight alpha, side x side (WIC, Fant scaling). 1 = done. */
 static int ld_toast_icon(const char* path_utf8, int side, u8* out)
 {
+#if defined(PS3RECOMP_VKD3D)
+    (void)path_utf8; (void)side; (void)out;
+    return 0;
+#else
     static const GUID clsid_factory = { 0xcacaf262, 0x9370, 0x4615, { 0xa1, 0x3b, 0x9f, 0x55, 0x39, 0xda, 0x4c, 0x0a } };
     static const GUID iid_factory = { 0xec5ec8a9, 0xc395, 0x4314, { 0x9c, 0x77, 0x54, 0xd7, 0xa9, 0x35, 0xff, 0x70 } };
     static const GUID fmt_bgra = { 0x6fddc324, 0x4e03, 0x4bfe, { 0xb1, 0x85, 0x3d, 0x77, 0x76, 0x8d, 0xc9, 0x0f } };
@@ -81,6 +87,7 @@ static int ld_toast_icon(const char* path_utf8, int side, u8* out)
     if (d) d->lpVtbl->Release(d);
     f->lpVtbl->Release(f);
     return ok;
+#endif
 }
 
 /* a small trophy cup centred at (cx, cy), about 2*r tall */
@@ -191,7 +198,11 @@ static int ld_toast_paint(const ld_toast_req* r, ID3D12Resource** up_out, u32* w
 static DWORD WINAPI ld_toast_worker(LPVOID arg)
 {
     (void)arg;
+#if defined(PS3RECOMP_VKD3D)
+    const HRESULT co = 0;
+#else
     const HRESULT co = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+#endif
     for (;;) {
         WaitForSingleObject(s_toast.ev, INFINITE);
         ld_toast_req r; int have = 0;

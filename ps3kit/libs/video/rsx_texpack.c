@@ -9,10 +9,14 @@
  * reference each), so a texture the cache evicts and decodes again is neither
  * read from its PNG nor uploaded again. LD_TEX_PACK_PRELOAD=0: no decoding ahead.
  */
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(PS3RECOMP_VKD3D)   /* the live renderer's: Windows, the PS4 */
 
 #define _CRT_SECURE_NO_WARNINGS
+#if defined(_WIN32)
 #include <windows.h>
+#else
+#include "../../runtime/platform/win32_compat.h"
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

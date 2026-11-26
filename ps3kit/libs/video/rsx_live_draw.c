@@ -24,9 +24,10 @@
 #include "ps3emu/yz_runtime_config.h"
 #include "ps3emu/yz_frontier_trace.h"
 
-#if !defined(_WIN32)
+#if !defined(_WIN32) && !defined(PS3RECOMP_VKD3D)
 
-/* Non-Windows: the whole path is a no-op (D3D12 is Windows-only). */
+/* Non-Windows without D3D12: the whole path is a no-op. (PS3RECOMP_VKD3D: the
+ * PS4, where D3D12 is vkd3d on RADV -- ps4-kit gpu/ps4_d3d12.h.) */
 int  rsx_live_draw_enabled(void) { return 0; }
 int  rsx_live_draw_init(void* hwnd, u32 w, u32 h, rsx_live_guest_ptr_fn f, void* u)
 { (void)hwnd; (void)w; (void)h; (void)f; (void)u; return 0; }
@@ -91,7 +92,7 @@ int  rsx_live_draw_w2_packet(u32 cls, u32 type, u32 method, u32 count, u32 dea0)
 { (void)cls; (void)type; (void)method; (void)count; (void)dea0; return 0; }
 int  rsx_live_draw_w2_nop(u32 count, u32 last_arg) { (void)count; (void)last_arg; return 0; }
 
-#else /* _WIN32 */
+#else /* _WIN32, or PS3RECOMP_VKD3D (the PS4) */
 
 #define _CRT_SECURE_NO_WARNINGS
 
@@ -124,6 +125,29 @@ static long ld_shader_stats_frame(void);   /* LD_SHADER_STATS, below */
 #endif
 #include <string.h>
 
+#if defined(PS3RECOMP_VKD3D)
+/* The PS4: the runtime's Win32 shim for the system side (events, threads,
+ * interlocked, timers), vkd3d's headers for D3D12/DXGI (ps4-kit's include/d3d).
+ * vkd3d declares its functions and COM methods ms_abi (as the libraries are
+ * built), the shim's callbacks are the platform's convention: WINAPI is
+ * vkd3d's while its headers are read, the shim's (nothing) again after. */
+#include "../../runtime/platform/win32_compat.h"
+#include "../../runtime/platform/win32_backtrace.h"   /* GetModuleFileNameA/W, GetModuleHandleA */
+#undef WINAPI
+#include <d3d12.h>
+#include <d3d12sdklayers.h>
+#include <dxgi1_4.h>
+#include <d3dcompiler.h>
+#include "ps4_d3d12.h"
+#undef WINAPI
+#define WINAPI
+/* No window on the PS4: the swap chain is the screen (GetClientRect finds no client area, so the
+ * window-size branches keep the render size). */
+static inline BOOL GetClientRect(HWND window, RECT* rect) { (void)window; (void)rect; return FALSE; }
+static inline BOOL SetDllDirectoryW(const wchar_t* dir) { (void)dir; return TRUE; }
+/* vkd3d signals a fence's SetEventOnCompletion event through this (ps4_d3d12_set_event_signaler) */
+static int ld_ps4_signal_event(void* event) { return SetEvent((HANDLE)event) ? 0 : (int)0x80004005; }
+#else
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -134,6 +158,7 @@ static long ld_shader_stats_frame(void);   /* LD_SHADER_STATS, below */
 #include <dxgi1_4.h>
 #include <dxgi1_6.h>
 #include <d3dcompiler.h>
+#endif
 #include "rsx_vertex_formats.h"
 #include <sys/stat.h>
 /* D3D12 recorder (my-changes/recorder/DESIGN.md): every command-list call goes
@@ -143,7 +168,11 @@ static long ld_shader_stats_frame(void);   /* LD_SHADER_STATS, below */
  * hash per call. Unset: direct call. */
 #define LD_BL_HOOKS 1   /* LD_BAR_LAZY (ascension host/walk): the wrappers call ld_bl_hook */
 #include "rsx_ld_recorder.h"
+#if defined(PS3RECOMP_VKD3D)
+#include "rsx_fsr3_ps4.h"   /* no FSR 3 on the PS4: the same state, every entry point a no-op */
+#else
 #include "rsx_fsr3.h"   /* FSR3_FG: AMD FSR 3.1 frame generation (ar-fsr) */
+#endif
 static int s_fsr3_game_frame;   /* set by the caller of ld_present: 1 = a game frame, 0 = movie */
 /* In-game settings menu (rsx_ingame_menu.h, included before ld_pp_present; ovl 2026-11-11): what it changes while
  * playing lives here, above the code that reads it. */
@@ -18888,7 +18917,11 @@ static u64 ld_vtx_raw_sig(const rsx_vertex_layout_plan* L)
  *   copies; it draws from a static zero vertex buffer / zero index buffer (one upload-heap buffer made once)
  *   with the real index count, its vertex program's layout and stride and today's pipeline, constants, textures,
  *   targets and draw reuse. FIFO walk, labels, park words, occlusion (off) unchanged. [gg2-win] per window. */
+#if defined(_MSC_VER)
 #include <intrin.h>
+#else
+#include <x86intrin.h>
+#endif
 enum { GP_TOT, GP_FETCH, GP_IDXF, GP_VCF, GP_VCU, GP_COPY, GP_IDXU, GP_REUSE, GP_N };
 enum { GC_E14, GC_E2E, GC_MIX, GC_OTH, GC_PRE, GC_OCC, GC_N };
 static int s_gg_state;                         /* 0 not read yet, 1 on, 2 off */
@@ -26674,6 +26707,17 @@ int rsx_live_draw_init(void* hwnd, u32 width, u32 height,
     ld_enable_dred();
     IDXGIFactory4* factory = NULL;
     if (FAILED(CreateDXGIFactory1(&IID_IDXGIFactory4, (void**)&factory))) return -1;
+#if defined(PS3RECOMP_VKD3D)
+    /* The PS4: its one GPU, through vkd3d on RADV (ps4-kit gpu/ps4_d3d12.c). Fences' events are the
+     * runtime shim's (CreateEventA): vkd3d signals them through its SetEvent. */
+    ps4_d3d12_set_event_signaler(ld_ps4_signal_event);
+    if (FAILED(D3D12CreateDevice(NULL, D3D_FEATURE_LEVEL_11_0, &IID_ID3D12Device, (void**)&g.dev))) {
+        fprintf(stderr, "[rsx] live-draw: no D3D12 device (vkd3d on RADV)\n");
+        factory->lpVtbl->Release(factory); return -1;
+    }
+    printf("[rsx] live-draw GPU: PS4 (vkd3d on RADV)\n");
+    g_ld_vram_mb = 2048; g_ld_gpu_vendor = 0x1002;   /* AMD (LD_VS_STRICT's default) */
+#else
     /* LD_GPU_WARP=1 (a test): Microsoft's software rasterizer (WARP) draws --
      * a GPU compiler independent of the card's driver (LD_EQ_CHECK). Slow. */
     { const char* we = getenv("LD_GPU_WARP");
@@ -26752,6 +26796,7 @@ int rsx_live_draw_init(void* hwnd, u32 width, u32 height,
             (void**)&g_ld_profile.adapter);
     }
 #endif
+#endif
     ld_open_info_queue();
     D3D12_COMMAND_QUEUE_DESC qd = {0};
     g.dev->lpVtbl->CreateCommandQueue(g.dev, &qd, &IID_ID3D12CommandQueue, (void**)&g.queue);
@@ -26802,6 +26847,9 @@ int rsx_live_draw_init(void* hwnd, u32 width, u32 height,
          * without waiting, and without the tearing flag a no-wait present is
          * still held to the compositor (150 instead of 240 frames a second). */
         {
+#if defined(PS3RECOMP_VKD3D)
+            g_ld_tearing = 0;   /* the PS4 flips at the vblank; a no-wait present drops the frame instead */
+#else
             IDXGIFactory5* f5 = NULL; BOOL tear = FALSE;
             if (SUCCEEDED(factory->lpVtbl->QueryInterface(factory, &IID_IDXGIFactory5, (void**)&f5)) && f5) {
                 if (FAILED(f5->lpVtbl->CheckFeatureSupport(f5, DXGI_FEATURE_PRESENT_ALLOW_TEARING, &tear, sizeof tear)))
@@ -26809,6 +26857,7 @@ int rsx_live_draw_init(void* hwnd, u32 width, u32 height,
                 f5->lpVtbl->Release(f5);
             }
             g_ld_tearing = tear ? 1 : 0;
+#endif
             if (g_ld_tearing) scd.Flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
             if (!g_ld_vsync)
                 printf("[rsx] present: no vsync%s\n", g_ld_tearing ? ", tearing allowed (variable refresh)" : " (tearing not supported)");
@@ -29337,8 +29386,29 @@ static void ld_vertex_diag_emit(const char* reason, int dump_surface)
  *        (PDH "GPU Engine(pid_<pid>_*engtype_3D)\Utilization Percentage")
  * ponytail: LD_PERF_OVERLAY_FPS=<n> sets the native rate SPD compares with.
  * -------------------------------------------------------------------------*/
+#if defined(PS3RECOMP_VKD3D)
+/* The PS4 has no performance counters to ask: the overlay's GPU figure is absent
+ * (the query never opens), the rest of the overlay works. */
+typedef void* PDH_HQUERY;
+typedef void* PDH_HCOUNTER;
+typedef struct { DWORD CStatus; union { LONG longValue; double doubleValue; LONGLONG largeValue; }; } PDH_FMT_COUNTERVALUE;
+typedef struct { wchar_t* szName; PDH_FMT_COUNTERVALUE FmtValue; } PDH_FMT_COUNTERVALUE_ITEM_W;
+#define PDH_FMT_DOUBLE 0x00000200
+#ifndef ERROR_SUCCESS
+#define ERROR_SUCCESS 0
+#endif
+static long PdhOpenQueryW(const wchar_t* s, size_t u, PDH_HQUERY* q) { (void)s; (void)u; *q = NULL; return -1; }
+static long PdhAddEnglishCounterW(PDH_HQUERY q, const wchar_t* p, size_t u, PDH_HCOUNTER* c)
+{ (void)q; (void)p; (void)u; *c = NULL; return -1; }
+static long PdhCollectQueryData(PDH_HQUERY q) { (void)q; return -1; }
+static long PdhCloseQuery(PDH_HQUERY q) { (void)q; return 0; }
+static long PdhGetFormattedCounterArrayW(PDH_HCOUNTER c, DWORD f, DWORD* size, DWORD* count,
+                                         PDH_FMT_COUNTERVALUE_ITEM_W* items)
+{ (void)c; (void)f; (void)items; *size = 0; *count = 0; return -1; }
+#else
 #include <pdh.h>
 #pragma comment(lib, "pdh.lib")
+#endif
 
 #define LD_OVL_W     136
 #define LD_OVL_H     154

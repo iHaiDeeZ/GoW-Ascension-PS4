@@ -20,12 +20,14 @@
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#elif defined(PS3RECOMP_VKD3D)
+#include "../../runtime/platform/win32_compat.h"   /* LONG */
 #endif
 
 /* All-zero: every optional behaviour and repair disabled. */
 const yz_runtime_config g_yz_runtime_config;
 
-#ifdef _WIN32
+#if defined(_WIN32) || defined(PS3RECOMP_VKD3D)   /* the live renderer's */
 volatile LONG               g_yz_a010_reference_camera_active = 0;
 volatile LONG               g_yz_a010_root_active             = 0;
 volatile LONG               g_yz_movement_proof_phase         = 0;
