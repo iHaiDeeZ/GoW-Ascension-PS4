@@ -181,6 +181,13 @@ __attribute__((constructor(200))) void gowa_early() {
     const char* prof = getenv("GOWA_PROFILER");
     if (prof && prof[0] == '1') ps4_hot_profiler_set_enabled(1);
 
+    // Texture checks: the renderer hashes a bound texture to see whether the game changed it. On Windows its write
+    // watch says which pages were written and the hash runs only for those; the PS4 has no write watch, so every
+    // bound texture was hashed every frame: ~25 a frame, a third of the walker's time in v00.11 (~25 ms a frame at
+    // 4.5 fps). A texture unchanged for 60 frames is now checked every 8th frame (a change shows within 8 frames);
+    // one that changed lately, every frame as before. LD_TEX_HASH_EVERY=1 in env.txt: every frame again.
+    set_default("LD_TEX_HASH_EVERY", "8");
+
     // Pictures for the lab ("shot"): the renderer's frame dump (LD_FRAME_DUMP) into /data/GOWA/shots, only when
     // asked (no periodic dumps: LD_FRAME_DUMP_FROM past any frame).
     make_dir("/data/GOWA/shots");

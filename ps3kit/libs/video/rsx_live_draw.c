@@ -6274,6 +6274,20 @@ static u32 texture_srv_slot(const rsx_dsp_texture* t)
               entry->last_hash_frame = g_ld_frames;
               g_ld_tex_hash_skipped++;
           } }
+        /* LD_TEX_HASH_EVERY=<n> (default 1; the PS4 build 8): a host with no write watch (POSIX: the shim's
+         * GetWriteWatch refuses, ld_dirty_enabled() is 0) hashed every texture at its first bind of every frame,
+         * a third of the PS4's walker time in God of War: Ascension (v00.11: ~25 textures a frame, ~25 ms; the
+         * hash reads them whole from memory). There a texture whose content has not changed for 60 frames is
+         * hashed only every n-th frame, staggered by its unit; a texture that changed in the last 60 frames is
+         * hashed every frame as before. A write to a static texture is seen within n frames. */
+        { static int hev = -1;
+          if (hev < 0) { const char* e = getenv("LD_TEX_HASH_EVERY"); hev = e ? atoi(e) : 1; if (hev < 1) hev = 1; }
+          if (hev > 1 && refresh_enabled && entry->tex && entry->last_hash_frame != g_ld_frames &&
+              !ld_dirty_enabled() && (!entry->dynamic_frame || g_ld_frames - entry->dynamic_frame > 60u) &&
+              ((g_ld_frames + i) % (u32)hev) != 0u) {
+              entry->last_hash_frame = g_ld_frames;
+              g_ld_tex_hash_skipped++;
+          } }
         int audit_only = 0;   /* the watch saw no write: only LD_TEX_AUDIT hashes it */
         if (refresh_enabled && entry->tex &&
             entry->last_hash_frame != g_ld_frames && entry->dirty_gen && ld_dirty_enabled()) {

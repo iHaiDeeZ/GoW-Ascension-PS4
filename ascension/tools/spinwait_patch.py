@@ -18,6 +18,9 @@ DECL = 'extern "C" void ppu_spin_backoff(int site);   /* tools/spinwait_patch.py
 # function -> [(retry label, site)]
 SITES = {
     "func_00466E28": [("loc_00466EA8", 0), ("loc_00466FE8", 1)],
+    # v00.12: the same wait on another path, the minimum of seven 16-bit progress counters against r5 with only
+    # the PPU spin hint (or 31,31,31) at its retry label: 43% of the main thread's samples in v00.11's profile
+    "func_00466274": [("loc_0046627C", 2)],
 }
 
 
