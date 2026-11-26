@@ -1494,15 +1494,6 @@ static inline char* _strdup(const char* s) { return strdup(s); }
 #endif
 
 #endif /* !_WIN32 */
-/* The calling thread's name for the host's tools: on the PS4 the kernel's (ps4-kit: its kernel view,
- * starvation guard and hang dumps; 16 characters there); elsewhere nothing (win32_compat.c). */
-#ifdef _WIN32
-static __inline void ps3_host_thread_name(const char* name) { (void)name; }
-#else
-#ifdef __cplusplus
-extern "C"
-#endif
-void ps3_host_thread_name(const char* name);
-#endif
+#include "host_thread_name.h"   /* ps3_host_thread_name */
 
 #endif /* PS3RECOMP_WIN32_COMPAT_H */

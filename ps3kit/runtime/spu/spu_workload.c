@@ -6,6 +6,7 @@
  * spu_workload_dispatch(); the registry is populated by the title's lifted set.
  */
 #include "spu_workload.h"
+#include "../platform/host_thread_name.h"   /* ps3_host_thread_name */
 #include "spu_lifted_job.h"   /* spu_run_lifted_job */
 #include "../ps3_log.h"      /* ps3_log_verbose */
 #include "spu_coherency.h"    /* lock-line lock (taskset bitsets) */

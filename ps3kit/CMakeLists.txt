@@ -245,8 +245,23 @@ if(PS3RECOMP_FFMPEG_RUNTIME)
     endif()
     target_include_directories(ps3recomp_runtime PRIVATE "${PS3RECOMP_FFMPEG_INCLUDE_DIR}")
     target_compile_definitions(ps3recomp_runtime PRIVATE PS3RECOMP_FFMPEG_RUNTIME)
-    target_link_libraries(ps3recomp_runtime PUBLIC ${CMAKE_DL_LIBS})
-    message(STATUS "  FFmpeg:       run-time loaded (headers in ${PS3RECOMP_FFMPEG_INCLUDE_DIR})")
+    # PS3RECOMP_FFMPEG_STATIC: link libavcodec + libavutil instead (a host with no dynamic loading: the PS4 build
+    # uses ps4-kit's static FFmpeg 7.1 from its sysroot). PS3RECOMP_FFMPEG_LIB_DIR: where they are, if not found.
+    option(PS3RECOMP_FFMPEG_STATIC "Link FFmpeg instead of loading it at run time" OFF)
+    if(PS3RECOMP_FFMPEG_STATIC)
+        find_library(PS3RECOMP_AVCODEC_LIB avcodec HINTS "${PS3RECOMP_FFMPEG_LIB_DIR}")
+        find_library(PS3RECOMP_AVUTIL_LIB avutil HINTS "${PS3RECOMP_FFMPEG_LIB_DIR}")
+        if(NOT PS3RECOMP_AVCODEC_LIB OR NOT PS3RECOMP_AVUTIL_LIB)
+            message(FATAL_ERROR "PS3RECOMP_FFMPEG_STATIC: libavcodec/libavutil not found "
+                "(pass -DPS3RECOMP_FFMPEG_LIB_DIR=<dir>)")
+        endif()
+        target_compile_definitions(ps3recomp_runtime PRIVATE PS3RECOMP_FFMPEG_STATIC)
+        target_link_libraries(ps3recomp_runtime PUBLIC "${PS3RECOMP_AVCODEC_LIB}" "${PS3RECOMP_AVUTIL_LIB}" m)
+        message(STATUS "  FFmpeg:       linked in (${PS3RECOMP_AVCODEC_LIB}, headers in ${PS3RECOMP_FFMPEG_INCLUDE_DIR})")
+    else()
+        target_link_libraries(ps3recomp_runtime PUBLIC ${CMAKE_DL_LIBS})
+        message(STATUS "  FFmpeg:       run-time loaded (headers in ${PS3RECOMP_FFMPEG_INCLUDE_DIR})")
+    endif()
 endif()
 
 # ---------------------------------------------------------------------------

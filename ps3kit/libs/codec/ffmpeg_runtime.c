@@ -10,7 +10,9 @@
 #include <stdlib.h>
 #include <string.h>
 
-#ifdef _WIN32
+#if defined(PS3RECOMP_FFMPEG_STATIC)
+/* FFmpeg is linked in: no library to open (see ff_load below). */
+#elif defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 typedef HMODULE ff_lib;
@@ -49,6 +51,46 @@ static const char* env_or(const char* name, const char* dflt)
     return (v && *v) ? v : dflt;
 }
 
+#if defined(PS3RECOMP_FFMPEG_STATIC)
+/* ps4-kit's static FFmpeg 7.1 is a minimal build (--disable-everything plus the decoders it names), and that
+ * configuration leaves libavcodec/aom_film_grain.o out while h2645_sei.o -- H.264's SEI, which the H.264 decoder
+ * pulls in -- calls this from ff_h2645_sei_reset: the link fails with it undefined. It frees the AOM film grain sets
+ * that ff_aom_parse_film_grain_sets fills; that parser lives in the same missing object, so nothing is ever
+ * allocated (and no PS3 movie carries AV1 film grain). Weak: a complete libavcodec's own definition wins. */
+__attribute__((weak)) void ff_aom_uninit_film_grain_params(void* s);
+__attribute__((weak)) void ff_aom_uninit_film_grain_params(void* s) { (void)s; }
+
+/* PS3RECOMP_FFMPEG_STATIC: a host with no dynamic loading (the PS4 build links ps4-kit's static FFmpeg 7.1 from its
+ * sysroot). The same table, pointing at the linked functions; the headers and the library are one build, so the
+ * major-version check of the run-time path is not needed. */
+static int ff_load(void)
+{
+    const char* off = getenv("PS3RECOMP_FFMPEG");
+    if (off && strcmp(off, "0") == 0) {
+        printf("[ffmpeg] disabled by PS3RECOMP_FFMPEG=0\n");
+        return -1;
+    }
+    s_ff.avcodec_version        = avcodec_version;
+    s_ff.avcodec_find_decoder   = avcodec_find_decoder;
+    s_ff.avcodec_alloc_context3 = avcodec_alloc_context3;
+    s_ff.avcodec_open2          = avcodec_open2;
+    s_ff.avcodec_free_context   = avcodec_free_context;
+    s_ff.avcodec_send_packet    = avcodec_send_packet;
+    s_ff.avcodec_receive_frame  = avcodec_receive_frame;
+    s_ff.avcodec_flush_buffers  = avcodec_flush_buffers;
+    s_ff.av_packet_alloc        = av_packet_alloc;
+    s_ff.av_packet_free         = av_packet_free;
+    s_ff.avutil_version         = avutil_version;
+    s_ff.av_frame_alloc         = av_frame_alloc;
+    s_ff.av_frame_free          = av_frame_free;
+    s_ff.av_frame_unref         = av_frame_unref;
+    s_ff.av_log_set_level       = av_log_set_level;
+    s_ff.av_log_set_level(AV_LOG_ERROR);
+    unsigned v = s_ff.avcodec_version();
+    printf("[ffmpeg] libavcodec %u.%u.%u linked in\n", v >> 16, (v >> 8) & 0xFF, v & 0xFF);
+    return 1;
+}
+#else
 static int ff_load(void)
 {
     const char* off = getenv("PS3RECOMP_FFMPEG");
@@ -110,6 +152,7 @@ static int ff_load(void)
     /* The libraries stay loaded for the life of the process. */
     return 1;
 }
+#endif /* PS3RECOMP_FFMPEG_STATIC */
 
 /* Load once, even when two codec modules open from different threads. */
 #ifdef _WIN32

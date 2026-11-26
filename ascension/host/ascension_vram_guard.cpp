@@ -642,3 +642,9 @@ extern "C" void ppu_game_log(ppu_context* ctx)
     printf("[game] %s\n", out);
 }
 
+#if !defined(__ORBIS__)
+/* tools/spinwait_patch.py puts a call to this at the retry label of the PPU's busy waits for SPU work in the lean
+ * lift. The PS4 build (ps4/gowa_ps4.cpp) yields and sleeps there, as its PPU thread shares a few cores with the SPU
+ * work; a PC has the cores, and spins as the game does. */
+extern "C" void ppu_spin_backoff(int site) { (void)site; }
+#endif

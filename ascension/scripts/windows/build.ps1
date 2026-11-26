@@ -27,7 +27,12 @@ if ($Configure -or -not (Test-Path (Join-Path $Build "build.ninja"))) {
         "-DASCENSION_SPU_FMA=$(& $onoff $Cfg.SPU_FMA)",
         "-DASCENSION_SPU_XFLOAT_APPROX=$(& $onoff $Cfg.SPU_XFLOAT_APPROX)",
         "-DASCENSION_SPU_LS_HOOKS=$(& $onoff $Cfg.SPU_LS_HOOKS)",
-        "-DASCENSION_SPU_CODEGEN2=$(& $onoff $Cfg.SPU_CODEGEN2)"
+        "-DASCENSION_SPU_CODEGEN2=$(& $onoff $Cfg.SPU_CODEGEN2)",
+        # the lean PPU lift (src\recomp-lean: registers in C locals, lean guest-stack stores) when it is there,
+        # as the PS4 build uses it; PPU_CLASSIC=1 in .env: src\recomp
+        # PPU_AVX2=0 in .env: the lifted PPU code without AVX2/FMA (as the PS4 build: its Jaguar has neither)
+        "-DASCENSION_PPU_AVX2=$(& $onoff (-not ((Get-Setting 'PPU_AVX2') -eq '0')))",
+        "-DASCENSION_PPU_LEAN_STORES=$(& $onoff ((Test-Path (Join-Path $Root 'src\recomp-lean\ppu_recomp.h')) -and -not ((Get-Setting 'PPU_CLASSIC') -eq '1')))"
     )
     if ($Cfg.SDL2_DIR) { $cmakeArgs += @("-DPS3RECOMP_PAD_SDL2=ON", "-DSDL2_DIR=`"$($Cfg.SDL2_DIR)`"") }
     if ($Cfg.PGO_PROFILE -and (Test-Path $Cfg.PGO_PROFILE)) {

@@ -17,6 +17,9 @@
  * the major the headers describe (libavcodec.so.63 / avcodec-63.dll for
  * FFmpeg 9.0) and is rejected if avcodec_version() reports another one.
  *
+ * PS3RECOMP_FFMPEG_STATIC (with the above): a host that cannot load libraries at run time (the PS4) links FFmpeg
+ * instead, and the same table points at the linked functions.
+ *
  * Run-time switches:
  *   PS3RECOMP_FFMPEG=0          never load FFmpeg (callback-only behaviour)
  *   PS3RECOMP_FFMPEG_AVCODEC=p  open libavcodec from path p instead

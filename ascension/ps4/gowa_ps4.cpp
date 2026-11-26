@@ -152,9 +152,13 @@ __attribute__((constructor(200))) void gowa_early() {
     // The game's own anti-aliasing (MLAA) was SPU work on the PS3; here it is CPU work, and the renderer holds
     // each frame's GET_REPORT until those SPU tasks finish (GCM_REPORT_SPU_HOLD_MS): v00.04 waited ~65 ms of
     // every frame for them (13 fps). Off on the PS4; the renderer's SMAA on the GPU (LD_SMAA, a title
-    // default) smooths the finished frame instead. PS3_PATCHES in env.txt picks other patches (the list
-    // replaces this one: "Disable MLAA|Unlock FPS" for both).
-    set_default("PS3_PATCHES", "Disable MLAA");
+    // default) smooths the finished frame instead. The switch is RPCS3's SPU patch (patches-rpcs3, the MLAA
+    // program's two instructions), as the EU PC port had it built in. v00.05-v00.09 used "Disable MLAA", the PPU
+    // half, alone: every 3D scene was black (the PC build showed it, 2026-11-26); with MLAA on, gameplay is
+    // black on the PC too (the SPUs post-process a frame that exists only on the GPU). With this patch the
+    // opening movie must be decoded (FFmpeg): with the decoder callback-only it never ended on the PC.
+    // PS3_PATCHES in env.txt picks other patches (the list replaces this one, '|' between names).
+    set_default("PS3_PATCHES", "Disable SPU MLAA - God of War: Ascension (01)");
 
     // Scheduling. The PS4 gives threads of one priority no turns (a busy thread keeps its core until it
     // blocks) and never boosts a starved one, unlike Windows, which the title's defaults were tuned on.

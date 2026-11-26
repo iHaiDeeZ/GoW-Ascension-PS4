@@ -19,6 +19,7 @@
  * psdevwiki; RPCS3 as a read-only fact oracle only.
  */
 
+#include "../../runtime/platform/host_thread_name.h"   /* ps3_host_thread_name */
 #include <math.h>
 #include "rsx_live_draw.h"
 #include "ps3emu/yz_runtime_config.h"

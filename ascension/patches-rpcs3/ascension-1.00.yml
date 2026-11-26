@@ -150,3 +150,15 @@ PPU-5842e8bc5420b6d10eee4cf24243e7d8647e477d:
       - [ be32, 0x00215884, 0x3880FFFF ]   # UI treasure[i]: ld r4,unlock bits -> li r4,-1 (orig E88416E8)
       - [ be32, 0x00570534, 0x38A003FF ]   # UI urnsAcquired (artifacts collected): lwz r5 -> li r5,0x3FF, the 10 known artifacts (orig 80A516F0)
       - [ be32, 0x0009CDD8, 0x38A003FF ]   # artifact cheats copier func_0009CD68: lwz r5 -> li r5,0x3FF (orig 80A516F0)
+
+# The SPU programs embedded in the executable (RPCS3 matches each by its own hash, so these are the same for
+# every version of the game that carries the program).
+SPU-7cd211ff1cbd33163eb0711440dccbb3c1dbcf6c:
+  "Disable SPU MLAA - God of War: Ascension (01)":
+    Games: *gowa_100_title
+    Author: "RPCS3's patch file (SPU patch); the EU PC port had it built in (its tools/patch_eboot.py: the same bytes)"
+    Notes: "The SPU half of RPCS3's MLAA switch: two instructions in the game's MLAA program (the SPU program at file offset 0x67F580 of EBOOT.ELF) become constants, and the SPUs no longer anti-alias the frame. Use it without \"Disable MLAA\" (the PPU half): that one alone turns the 3D picture black in this port."
+    Patch Version: 1.0
+    Patch:
+      - [ be32, 0x04440, 0x40800002 ]   # clgt $2,$6,$9 -> il $2,0 (orig 58024302)
+      - [ be32, 0x056C4, 0x4080008A ]   # andc $10,$27,$26 -> il $10,1 (orig 58268D8A; RPCS3's word as the PC port wrote it)
