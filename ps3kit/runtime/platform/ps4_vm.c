@@ -86,6 +86,20 @@ uint8_t* ps4_vm_reserve(void)
     return (uint8_t*)a;
 }
 
+/* Zeroes a block of direct memory before it is mapped at its guest address: mapped where the kernel likes,
+ * cleared, unmapped (the block stays allocated). Zeroing it in place, after the fixed map, lost writes: another
+ * thread can use the granule without faulting as soon as it is mapped, and the memset then wiped what it wrote
+ * (the same race corrupted SSBU, TOTK and BOTW's guest memory). 0 when done; else the caller zeroes in place. */
+static int zero_phys(int64_t phys, size_t len)
+{
+    void* tmp = NULL;
+    if (sceKernelMapDirectMemory(&tmp, len, PROT_READ | PROT_WRITE, 0, phys, PS4VM_GRANULE) != 0 || !tmp)
+        return -1;
+    memset(tmp, 0, len);
+    sceKernelMunmap(tmp, len);
+    return 0;
+}
+
 /* Backs [g0, g1) with direct memory, in runs of at most PS4VM_RUN_MAX. */
 static int map_run(uint8_t* base, uint32_t g0, uint32_t g1)
 {
@@ -99,9 +113,10 @@ static int map_run(uint8_t* base, uint32_t g0, uint32_t g1)
                                                       PS4VM_WB_ONION, &phys);
             if (r == 0) {
                 void* at = base + (uint64_t)g0 * PS4VM_GRANULE;
+                const int zeroed = zero_phys(phys, len) == 0;
                 r = sceKernelMapDirectMemory(&at, len, PROT_READ | PROT_WRITE, PS4VM_MAP_FIXED, phys, PS4VM_GRANULE);
                 if (r == 0) {
-                    memset(at, 0, len);   /* before anything can see it: commits precede the guest's use */
+                    if (!zeroed) memset(at, 0, len);   /* no scratch window: in place, as before */
                     for (uint32_t g = g0; g < g0 + n; g++) granule_set(g);
                     s_committed += len;
                     s_maps++;
@@ -206,6 +221,8 @@ int ps4_vm_is_committed(uint32_t addr)
 static uint8_t*         s_fault_base;
 static struct sigaction s_prev_segv, s_prev_bus;
 static volatile uint32_t s_fault_commits;
+static volatile uint32_t s_fault_retries;     /* faults on a granule another thread had backed meanwhile */
+static _Thread_local uintptr_t t_retried_at;  /* the address this thread last ran again (one retry each) */
 
 static void ps4_vm_fault(int sig, siginfo_t* si, void* uctx)
 {
@@ -216,11 +233,23 @@ static void ps4_vm_fault(int sig, siginfo_t* si, void* uctx)
         if (!granule_mapped(addr / PS4VM_GRANULE)) {
             if (commit_range(s_fault_base, addr & ~(PS4VM_GRANULE - 1), PS4VM_GRANULE) == 0) {
                 __atomic_add_fetch(&s_fault_commits, 1, __ATOMIC_RELAXED);
+                t_retried_at = 0;
                 return;   /* backed now: the instruction runs again */
             }
             report_failure(1);   /* then the crash handler: a crash report, not a silent stop */
+        } else if (t_retried_at != at) {
+            /* Backed already: another thread backed this granule between this thread's fault and the look above
+             * (two first touches of one granule at once). Run the access again, as Windows' handler does (its
+             * VirtualAlloc commit succeeds on a committed page). GoW Ascension v00.08 and v00.10 crashed here:
+             * memcpy in _cellSpursLFQueuePushBody (a fios thread filling a SPURS queue) at guest 0xCC650000 and
+             * 0xCBCA0000, granule boundaries, SEGV_ACCERR. A second fault at the same address is a real
+             * protection fault (a stack guard page) and goes on to the crash handler. */
+            t_retried_at = at;
+            __atomic_add_fetch(&s_fault_retries, 1, __ATOMIC_RELAXED);
+            return;
         }
-        /* Already backed (a protection fault) or no memory left: not ours. */
+        t_retried_at = 0;
+        /* A protection fault or no memory left: not ours. */
     }
     const struct sigaction* prev = sig == SIGBUS ? &s_prev_bus : &s_prev_segv;
     if ((prev->sa_flags & SA_SIGINFO) && prev->sa_sigaction) { prev->sa_sigaction(sig, si, uctx); return; }
@@ -242,6 +271,7 @@ void ps4_vm_install_fault_commit(uint8_t* base)
 }
 
 uint32_t ps4_vm_fault_commits(void) { return s_fault_commits; }
+uint32_t ps4_vm_fault_retries(void) { return s_fault_retries; }
 
 uint64_t ps4_vm_committed_bytes(void) { return s_committed; }
 uint32_t ps4_vm_mappings(void) { return s_maps; }

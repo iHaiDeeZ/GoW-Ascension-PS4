@@ -194,6 +194,7 @@ extern "C" int32_t sceKernelAvailableDirectMemorySize(off_t start, off_t end, si
                                                       size_t* size_out);
 extern "C" size_t sceKernelGetDirectMemorySize(void);
 extern "C" uint64_t ps4_vm_committed_bytes(void);  // ps3kit runtime/platform/ps4_vm.c: the guest's backed memory
+extern "C" uint32_t ps4_vm_fault_retries(void);    // ...and its first-touch races run again (v00.11)
 // ps3kit runtime/spu/spu_interp.c: the SPU code run by the interpreter since the last call (none lifted for it)
 extern "C" void spu_interp_report(char* out, size_t size, int top);
 
@@ -244,9 +245,11 @@ void* status_thread(void*) {
         ps4_kit_lazy_stack_stats(&s);
         char line[640];
         int n = snprintf(line, sizeof line,
-                         "[ps4] status: memory: direct largest free %zu MiB, flexible free %zu MiB, guest %llu MiB, "
+                         "[ps4] status: memory: direct largest free %zu MiB, flexible free %zu MiB, guest %llu MiB "
+                         "(%u first-touch races run again), "
                          "%s; stacks %u (%u live, %u starts waited for one; %u growth faults, %llu MiB)",
-                         direct >> 20, flexible >> 20, (unsigned long long)(ps4_vm_committed_bytes() >> 20), heap,
+                         direct >> 20, flexible >> 20, (unsigned long long)(ps4_vm_committed_bytes() >> 20),
+                         ps4_vm_fault_retries(), heap,
                          s.stacks, s.in_use, s.waits, s.faults, (unsigned long long)(s.backed_bytes >> 20));
 #if defined(PS3RECOMP_VKD3D)
         ps4_d3dcompile_stats_t c;

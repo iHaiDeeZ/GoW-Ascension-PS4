@@ -23,6 +23,8 @@ uint32_t ps4_vm_mappings(void);
  * touch); other faults go to the previous handler. */
 void ps4_vm_install_fault_commit(uint8_t* base);
 uint32_t ps4_vm_fault_commits(void);
+/* Faults on a granule another thread backed meanwhile, run again (the first-touch race). */
+uint32_t ps4_vm_fault_retries(void);
 
 #ifdef __cplusplus
 }

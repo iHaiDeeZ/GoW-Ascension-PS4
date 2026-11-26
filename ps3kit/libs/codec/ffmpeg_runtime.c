@@ -52,7 +52,7 @@ static const char* env_or(const char* name, const char* dflt)
 }
 
 #if defined(PS3RECOMP_FFMPEG_STATIC)
-/* ps4-kit's static FFmpeg 7.1 is a minimal build (--disable-everything plus the decoders it names), and that
+/* ps4-kit's static FFmpeg 7.1 is a minimal build (only the decoders it names), and that
  * configuration leaves libavcodec/aom_film_grain.o out while h2645_sei.o -- H.264's SEI, which the H.264 decoder
  * pulls in -- calls this from ff_h2645_sei_reset: the link fails with it undefined. It frees the AOM film grain sets
  * that ff_aom_parse_film_grain_sets fills; that parser lives in the same missing object, so nothing is ever
