@@ -12,6 +12,7 @@
 //   /data/GOWA/env.txt           optional NAME=value lines, set before the defaults (a test switch
 //                                without a rebuild)
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -65,7 +66,10 @@ void load_env_file(const char* path) {
 
 void set_default(const char* name, const char* value) { setenv(name, value, 0); }
 
-// The log: stdout and stderr both into one file, line-buffered so a kill loses at most a line.
+// The log: stdout and stderr both into one file, line-buffered so a kill loses at most a line. Not
+// freopen: musl's moves the new file onto the stream's descriptor with dup3, which the PS4's kernel
+// lacks; v00.01's freopen created gowa.log and failed, and the whole log went nowhere. open + dup2, as
+// Blur and Skylanders do.
 void open_log() {
     char path[256], prev[256];
     snprintf(path, sizeof path, "%s/logs/gowa.log", kData);
@@ -74,14 +78,39 @@ void open_log() {
         unlink(prev);
         rename(path, prev);
     }
-    if (freopen(path, "w", stdout)) {
-        setvbuf(stdout, nullptr, _IOLBF, 0);
-        dup2(fileno(stdout), fileno(stderr));
-        setvbuf(stderr, nullptr, _IOLBF, 0);
+    const int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (fd < 0) {
+        ps4_boot_tracef("gowa: %s cannot be created (errno %d)", path, errno);
+        return;
     }
+    const int out = dup2(fd, 1), err = dup2(fd, 2);
+    if (fd > 2) close(fd);
+    setvbuf(stdout, nullptr, _IOLBF, 0);
+    setvbuf(stderr, nullptr, _IOLBF, 0);
+    ps4_boot_tracef("gowa: log %s (stdout %d, stderr %d)", path, out, err);
     const time_t now = time(nullptr);
     printf("[ps4] God of War: Ascension (PS4) log, %s", ctime(&now));
     printf("[ps4] CPU %u MHz\n", ps4_kit_cpu_mhz());
+}
+
+// Before main and the runtime's own static constructors (their prints land in the log too), after the
+// kit's (101).
+__attribute__((constructor(200))) void gowa_early() {
+    make_dir(kData);
+    make_dir("/data/GOWA/logs");
+    make_dir("/data/GOWA/hdd0");
+    make_dir("/data/GOWA/hdd1");
+    open_log();
+    load_env_file("/data/GOWA/env.txt");
+
+    // Host stacks. ps3recomp gives every PPU and SPU thread 256 MiB (each guest call is a host call),
+    // which Windows reserves and commits as it grows; the PS4 maps a stack whole, from the ~290 MiB of
+    // flexible memory the app has: v00.01's second such thread failed, and every one after it. Those
+    // are reserved now and backed with direct memory as they grow (1 MiB at once: 150 s of the Linux
+    // build's boot went 444 KiB deep at most, scripts/stack-depths.sh). Every other thread's stack
+    // comes from the heap (direct memory too), leaving flexible memory to the system's libraries.
+    ps4_kit_set_lazy_thread_stacks(16u << 20, 1u << 20);
+    ps4_kit_set_thread_stacks_from_heap(1);
 }
 
 }  // namespace
@@ -95,13 +124,6 @@ extern "C" void ps4_kit_configure_heap(ps4_kit_heap_options* o) {
 }
 
 extern "C" const char* ps4_app_startup(void) {
-    make_dir(kData);
-    make_dir("/data/GOWA/logs");
-    make_dir("/data/GOWA/hdd0");
-    make_dir("/data/GOWA/hdd1");
-    open_log();
-    load_env_file("/data/GOWA/env.txt");
-
     set_default("PS3_HDD0_ROOT", "/data/GOWA/hdd0");
     set_default("PS3_HDD1_ROOT", "/data/GOWA/hdd1");
 
@@ -117,4 +139,12 @@ extern "C" const char* ps4_app_startup(void) {
     }
     printf("[ps4] the game is in neither /app0/game nor /data/GOWA/game (PS3_GAME/USRDIR/EBOOT.ELF)\n");
     return nullptr;
+}
+
+// Lazily backed stacks so far, for the runtime's status lines.
+extern "C" void gowa_ps4_stack_note(void) {
+    ps4_kit_lazy_stack_stats_t s;
+    ps4_kit_lazy_stack_stats(&s);
+    printf("[ps4] stacks: %u reserved, %u growth faults, %llu MiB backed\n", s.stacks, s.faults,
+           (unsigned long long)(s.backed_bytes >> 20));
 }
