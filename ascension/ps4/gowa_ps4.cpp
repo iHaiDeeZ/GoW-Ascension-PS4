@@ -157,8 +157,28 @@ __attribute__((constructor(200))) void gowa_early() {
     // half, alone: every 3D scene was black (the PC build showed it, 2026-11-26); with MLAA on, gameplay is
     // black on the PC too (the SPUs post-process a frame that exists only on the GPU). With this patch the
     // opening movie must be decoded (FFmpeg): with the decoder callback-only it never ended on the PC.
+    // Motion blur is off as well (v00.16, RPCS3's "Disable Motion Blur", the PPU side): the PC's opening cinematic did
+    // 5-8% less SPU work a frame without it (scripts/spu-bench.py: ~92 -> 85-87 ms a frame).
     // PS3_PATCHES in env.txt picks other patches (the list replaces this one, '|' between names).
-    set_default("PS3_PATCHES", "Disable SPU MLAA - God of War: Ascension (01)");
+    set_default("PS3_PATCHES", "Disable SPU MLAA - God of War: Ascension (01)|Disable Motion Blur");
+
+    // Quality for the frame rate (v00.16: lower quality, shadows off, so that the PS4 gets near 30 fps).
+    //   PS3_NO_SHADOWS=1: the game's dynamic shadows off (its own switch word, ps3kit cellPad.c; the in-game menu's
+    //     "Dynamic shadows" turns them back on live). The PC's opening cinematic: ~1,320 -> 555 draws a frame (with
+    //     motion blur off too: 473, and ~16% less SPU work); the walker costs ~62 us a draw here (v00.14: ~70 ms a
+    //     frame for ~1,130 draws).
+    //   PS3_RENDER_SCALE=100: 1280x720, the PS3's own resolution, instead of the title's 2x (2560x1440): a quarter of
+    //     the pixels for the GPU and of the render targets' memory; the swap chain scales it to the screen (RCAS
+    //     sharpening).
+    // PS3_NO_SHADOWS=0 / PS3_RENDER_SCALE=200 in env.txt: as before.
+    set_default("PS3_NO_SHADOWS", "1");
+    set_default("PS3_RENDER_SCALE", "100");
+
+    // SPU exits (v00.16): a lifted trampoline exit tail-calls its target when the drain loop would do nothing else with
+    // it (SPU_LIFT_DIRECT: the lift rewritten by tools/spu_lift_rewrite.py, with its call ends and MFC channel fast
+    // paths). The drain loop was 11% of the SPU workers' time in v00.14. SPU_DIRECT=0 in env.txt: every exit through
+    // the loop as before.
+    set_default("SPU_DIRECT", "1");
 
     // Scheduling. The PS4 gives threads of one priority no turns (a busy thread keeps its core until it
     // blocks) and never boosts a starved one, unlike Windows, which the title's defaults were tuned on.
@@ -176,6 +196,16 @@ __attribute__((constructor(200))) void gowa_early() {
     //     brbDriver and two SPU taskset tasks each held a core, ~1 s of CPU a second), so at 700 they kept every
     //     core, three workers got no CPU at all (the guard's 100 ms raises were too little) and the work they waited
     //     for never finished. ZP_THREADS / ZP_PRIO in env.txt still set them (a test).
+    //   v00.16: two more threads, parked (ZP_ACTIVE=4: the four run as before), any thread on any lane (ZP_MUX), the
+    //     extra two below the game's threads (ZP_PRIO_FROM=4, ZP_PRIO=-1: 730): v00.14 used ~4.9 of the 7 cores with
+    //     the four full and ~2 lanes of work queued. The lab's "pool 6" lets them in live (they take only cores no
+    //     thread at 700 wants; the four keep the work going whatever they get), "pool 4" parks them again. ZP_ACTIVE=6
+    //     in env.txt: from the start.
+    set_default("ZP_THREADS", "6");
+    set_default("ZP_MUX", "1");
+    set_default("ZP_ACTIVE", "4");
+    set_default("ZP_PRIO_FROM", "4");
+    set_default("ZP_PRIO", "-1");
 
     // New pipelines: the renderer's "floor zero" (its default) holds a frame until every pipeline its draws need is
     // built. v00.07/v00.08 turned it off (LD_FLOOR_ZERO=0: a draw whose pipeline was building was left out) and the
@@ -361,6 +391,8 @@ void spin_report(char* out, size_t size) {
 //   threads         the kernel's view of every thread (two looks 500 ms apart: running, ready, asleep in what)
 //   profile on|off  the kit's hot-spot profiler (profile.log every 10 s); "profile" alone: its latest window
 //   shot            the next frame: the surface the game presented and what the screen shows (two .ppm files)
+//   pool [n [prio]] the SPU pool, live: n threads run (the others park), the extra threads' priority (-1: below the
+//                   game's threads, 0: as theirs, 99: as placed); "pool" alone: as it is
 // The lab's thread touches neither the game's state nor its locks; a shot is the renderer's own frame dump.
 
 void lab_send(int fd, const void* data, size_t n) {
@@ -429,6 +461,20 @@ bool keep_perf(const char* line) {
 
 extern "C" uint32_t cellGcm_flip_request_count(void);  // ps3kit libs/video/cellGcmSys.c: the game's flips
 extern "C" int rsx_live_draw_request_shot(void);         // ps3kit libs/video/rsx_live_draw.c
+extern "C" int zp_set_active(int n, int prio);           // ps3kit libs/spurs/zp_pool.inc: the SPU pool, live
+extern "C" void zp_pool_report(char* out, size_t size);
+
+void lab_pool(int fd, const char* arg) {
+    int n = 0, prio = -100;
+    if (sscanf(arg, "%d %d", &n, &prio) >= 1) {
+        zp_set_active(n, prio);
+        printf("[lab] pool: %d threads run%s\n", n, prio != -100 ? ", extra threads' priority changed" : "");
+        fflush(stdout);
+    }
+    char line[256];
+    zp_pool_report(line, sizeof line);
+    lab_say(fd, line);
+}
 
 void lab_stats(int fd) {
     char line[320];
@@ -563,8 +609,9 @@ void* lab_thread(void* arg) {
                 else if (!strncmp(cmd, "threads", 7)) ps4_kstate_report(fd, "lab", 500);
                 else if (!strncmp(cmd, "profile", 7)) lab_profile(fd, cmd[7] ? cmd + 8 : "");
                 else if (!strncmp(cmd, "shot", 4)) lab_shot(fd);
+                else if (!strncmp(cmd, "pool", 4)) lab_pool(fd, cmd[4] ? cmd + 5 : "");
                 else if (!strncmp(cmd, "quit", 4)) break;
-                else lab_say(fd, "commands: stats, log [n], threads, profile [on|off], shot, quit\n");
+                else lab_say(fd, "commands: stats, log [n], threads, profile [on|off], shot, pool [n [prio]], quit\n");
                 lab_say(fd, ".\n");
                 len = 0;
                 continue;

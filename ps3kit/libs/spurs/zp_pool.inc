@@ -46,6 +46,13 @@ static unsigned long long s_zs_next;
 static unsigned s_zp_spin_us = 30, s_zp_safety_us = 1000;
 /* zp-3 tuning: ZP_PRIO, and ZP_AB (side B in odd 15 s windows: ZP_SPIN_US_B, ZP_PRIO_B) */
 static int s_zp_prio = 99, s_zp_prio_b = 99, s_zp_ab;
+/* Extra threads (2026-11-27, the PS4: ~2 of its 7 cores idle while 4 threads ran full with work queued):
+ *   ZP_PRIO_FROM=<k>  ZP_PRIO applies to threads k.. only; the ones below keep their placed priority (0: every thread)
+ *   ZP_MUX=1          any thread runs any lane, also with as many threads as lanes (else each thread has its own lane)
+ *   ZP_ACTIVE=<n>     threads n.. stay parked: no runs, never the leader, not woken for fills, until zp_set_active()
+ *                     lets them in (live: the PS4 lab's "pool"); unset: every thread runs */
+static int s_zp_prio_from, s_zp_mux_force;
+static volatile LONG g_zp_active = 99;
 static unsigned s_zp_spin_b = 30;
 static volatile int g_zp_side;            /* 1 = side B now */
 static volatile LONG g_zp_side_gen;       /* bumped at every side change: threads re-apply their priority */
@@ -90,6 +97,9 @@ static int zp_enabled(void)
         s = getenv("ZP_AB"); s_zp_ab = s && *s == '1';
         s = getenv("ZP_SPIN_US_B"); if (s) s_zp_spin_b = (unsigned)atoi(s);
         s = getenv("ZP_PRIO_B"); if (s && *s) s_zp_prio_b = atoi(s);
+        s = getenv("ZP_PRIO_FROM"); if (s && *s) s_zp_prio_from = atoi(s);
+        s = getenv("ZP_MUX"); s_zp_mux_force = s && *s == '1';
+        s = getenv("ZP_ACTIVE"); if (s && atoi(s) > 0) g_zp_active = atoi(s);
     }
     return s_e;
 }
@@ -302,9 +312,20 @@ static DWORD WINAPI zp_worker(LPVOID p)
         {   const LONG g = __atomic_load_n(&g_zp_side_gen, __ATOMIC_RELAXED);
             if (g != prio_gen) {
                 prio_gen = g;
-                const int pr = zp_prio_now();
+                const int pr = (int)me >= s_zp_prio_from ? zp_prio_now() : 99;
                 SetThreadPriority(GetCurrentThread(), pr >= -2 && pr <= 2 ? pr : prio_base);
             } }
+        if ((LONG)me >= __atomic_load_n(&g_zp_active, __ATOMIC_RELAXED) && !si->stopping) {
+            /* parked (ZP_ACTIVE): not idle (no fill wake picks it), not the leader; zp_set_active and stop wake it. A
+             * fill that woke it just as it was parked is taken by the leader's next look (ZP_SAFETY_US at most). */
+            zp_resign(si, z, me);
+            const LONG seen = T->word;
+            ReleaseSRWLockExclusive(&si->lock);
+            LONG cmp = seen;
+            WaitOnAddress((volatile VOID*)&T->word, &cmp, sizeof(LONG), 100);
+            AcquireSRWLockExclusive(&si->lock);
+            continue;
+        }
         const int lane = zp_pick(si, z, me);
         if (lane >= 0) {
             struct SpursPmSlot* slot = &si->slots[lane];
@@ -393,6 +414,32 @@ static DWORD WINAPI zp_worker(LPVOID p)
     return 0;
 }
 
+/* The PS4 lab's "pool" (live): n > 0 lets threads 0..n-1 run (the others park), prio != -100 sets the priority of
+ * threads from ZP_PRIO_FROM on (a THREAD_PRIORITY_* level -2..2, 99: as placed) and every thread applies it at its
+ * next look. Returns the active count. */
+int zp_set_active(int n, int prio)
+{
+    if (n > 0) __atomic_store_n(&g_zp_active, (LONG)n, __ATOMIC_SEQ_CST);
+    if (prio != -100) { s_zp_prio = prio; s_zp_prio_b = prio; _InterlockedIncrement(&g_zp_side_gen); }
+    for (int i = 0; i < MAX_SPURS_INST; i++) {
+        ZpInst* z = &s_zp[i];
+        if (!z->on) continue;
+        for (u32 k = 0; k < z->nthr; k++) { _InterlockedIncrement(&z->t[k].word); WakeByAddressAll((PVOID)&z->t[k].word); }
+        if (z->ev) SetEvent(z->ev);
+    }
+    return (int)__atomic_load_n(&g_zp_active, __ATOMIC_RELAXED);
+}
+
+/* The pool for the lab: threads, lanes, mux, active, the extra threads' priority. */
+void zp_pool_report(char* out, size_t size)
+{
+    const ZpInst* z = &s_zp[0];
+    const LONG a = __atomic_load_n(&g_zp_active, __ATOMIC_RELAXED);
+    snprintf(out, size, "pool: %s, %u threads for %u lanes%s; active %ld; priority of threads %d.. %d%s\n",
+             z->on ? "on" : "off", z->nthr, s_inst[0].nspus, z->mux ? " (any thread runs any lane)" : "",
+             (long)(a < (LONG)z->nthr ? a : (LONG)z->nthr), s_zp_prio_from, s_zp_prio, s_zp_prio == 99 ? " (as placed)" : "");
+}
+
 /* spurs_scheduler_start with ZP_POOL=1 (after its memsets): the pool instead of workers + kernel. */
 static s32 zp_start(struct SpursInst* si)
 {
@@ -408,7 +455,7 @@ static s32 zp_start(struct SpursInst* si)
     { const char* e = getenv("ZP_THREADS"); if (e && atoi(e) > 0) n = atoi(e); }
     if (n > (int)si->nspus) n = (int)si->nspus;
     z->nthr = (u32)n;
-    z->mux = z->nthr < si->nspus;
+    z->mux = z->nthr < si->nspus || s_zp_mux_force;
     z->ev = CreateEventA(NULL, FALSE, FALSE, NULL);
 #ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
 #define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
