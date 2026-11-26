@@ -1,6 +1,8 @@
 {
  "_about": "tools/spu_native_hooks.py: per lifted SPU module, function -> native routine at its entry (host/spu/*.c); '?name' may take the whole function.",
  "jobmod_0be5cb89a80c_e41E8": {
-  "jobmod_0be5cb89a80c_e41E8_spu_func_00004930": "?gowa_g6_noise_4930"
+  "jobmod_0be5cb89a80c_e41E8_spu_func_00004930": "?gowa_g6_noise_4930",
+  "jobmod_0be5cb89a80c_e41E8_spu_func_000063B4": "gowa_g6_cell_63b4",
+  "jobmod_0be5cb89a80c_e41E8_spu_func_00006A90": "gowa_g6_cell_6a90"
  }
 }

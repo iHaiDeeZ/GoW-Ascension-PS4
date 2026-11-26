@@ -39,10 +39,17 @@ def main():
             head = "void %s(spu_context* ctx) {\n" % func
             if src.count(head) != 1:
                 sys.exit("spu_native_hooks: %s not found once in %s" % (func, module))
-            label = "loc_%s:" % func[-8:]
-            if label in src:
-                sys.exit("spu_native_hooks: %s's code is also merged into another function (%s): "
-                         "an entry hook would miss that way in" % (func, label))
+            # its loop's own back edge may carry its label inside it; anywhere else the label means a copy
+            label = "\nloc_%s:\n" % func[-8:]
+            own0 = src.index(head)
+            own1 = src.find("\n}\n", own0)
+            pos = src.find(label)
+            while pos >= 0:
+                if not (own0 < pos < own1):
+                    sys.exit("spu_native_hooks: %s's code is also merged into another function (%s): an entry hook "
+                             "would miss that way in (make it a function of its own: tools/jobmods_extra_funcs.json)"
+                             % (func, label.strip()))
+                pos = src.find(label, pos + 1)
             at = src.index(head) + len(head)
             if src.startswith(call, at):
                 print("spu_native_hooks: %s -> %s (already)" % (func, name))

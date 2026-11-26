@@ -16,9 +16,22 @@
  * Any other arguments run the routine, as in the main menu, whose scale is not zero. A line "[g6-noise]" every
  * 2^25 calls gives the counts.
  *
+ * The pixel loop around it, 0x63B4 (v00.13): a pass makes 4 pixels, 16 passes a cell of 64, 2 cells a row, rows
+ * 1-15 of the job's tile. A pass adds four noise calls to each pixel's running sum, in the array at r125, and makes
+ * the pixels at r100: three channels the cell's, in r127, and the fourth from the sum. The noise's arguments are the
+ * pass's position times the 16 constants in r109-r124. With those zero and the cell's sums zero, the sums stay zero
+ * and all of a cell's pixels are the same: the job makes 2,048 pixels of which 32 differ. So the loop is left at its
+ * last pass, and at its exit, 0x6A90, that pass's 32 bytes go to the passes left out. The position, in r82, r83,
+ * r85 and r88, stays where it was for that pass: it only meets the zeros, and the loop's next entry reloads it.
+ * GOWA_G6_CELL: 1, the default; 2, the check (every pass runs, and at the exit the cell is compared with its last
+ * pass and its sums with zero; the "[g6-cell]" line counts the wrong ones); 0: off. 0x63B4 and 0x6A90 are their
+ * own functions in this lift (tools/jobmods_extra_funcs.json: with --merge-chunks the loop was also copied into
+ * 0x4AB0's function, where an entry hook would not see it).
+ *
  * Adapted from rigaz29/Ascension-R native/spu_g6_noise.c (MIT License, Copyright (c) 2026 Ryan Bagas), whose
- * notes measured the shortcut (docs/notes/2026-11-05-general6-noise-review.md: General6 -43..-50% of its worker
- * time, 0 differences in replay). Hooked in by tools/spu_native_hooks.py (tools/spu_native_hooks.json).
+ * notes measured both (docs/notes/2026-11-05-general6-noise-review.md: the noise -43..-50% of General6's worker
+ * time, the cells another -5.4 ms a flip; 0 differences in replay, 1.57 M cells checked in the fight, 0 wrong).
+ * Hooked in by tools/spu_native_hooks.py (tools/spu_native_hooks.json).
  */
 #include "spu_context.h"
 #include <stdint.h>
@@ -28,7 +41,7 @@
 
 extern void jobmod_0be5cb89a80c_e41E8_spu_func_00004930(spu_context* ctx);
 
-static __thread int t_g6_guard;
+static SPU_THREAD_LOCAL int t_g6_guard;
 static volatile long long s_g6_zero, s_g6_other, s_g6_bad;
 
 static int g6_mode(void)
@@ -85,4 +98,91 @@ int gowa_g6_noise_4930(spu_context* ctx)
     memcpy(r, &ctx->gpr[3], 16);
     if (r[0] | r[1]) __atomic_add_fetch(&s_g6_bad, 1, __ATOMIC_RELAXED);
     return 1;
+}
+
+/* ---- the cells: 0x63B4's entry and 0x6A90's ---- */
+
+#define CELL_PASSES 64u
+static SPU_THREAD_LOCAL uint32_t t_cell_left, t_cell_out, t_cell_sum;
+static volatile long long s_cell_on, s_cell_off, s_cell_bad;
+
+static int cell_mode(void)
+{
+    static volatile int m = -1;
+    int v = m;
+    if (v >= 0) return v;
+    const char* e = getenv("GOWA_G6_CELL");
+    v = e ? atoi(e) : 1;
+    m = v;
+    if (v) fprintf(stderr, "[g6-cell] General6's cells: a cell whose noise is zero is made from its last pass "
+                           "(GOWA_G6_CELL=%d)\n", v);
+    return v;
+}
+
+static void cell_count(volatile long long* c)
+{
+    if (!(__atomic_add_fetch(c, 1, __ATOMIC_RELAXED) & 0x3FFFF))
+        fprintf(stderr, "[g6-cell] %lld cells made from their last pass, %lld not; %lld of them wrong\n",
+                s_cell_on, s_cell_off, s_cell_bad);
+}
+
+static void cell_step(u128* r, uint32_t by)
+{
+    for (int i = 0; i < 4; i++) r->_u32[i] += by;
+}
+
+void gowa_g6_cell_63b4(spu_context* ctx)
+{
+    const int mode = cell_mode();
+    if (!mode) return;
+    const uint32_t r1 = ctx->gpr[1]._u32[0];
+    const uint32_t n = spu_ls_read32(ctx, r1 + 0x870u), sum = ctx->gpr[125]._u32[0], out = ctx->gpr[100]._u32[0];
+    /* the first pass of a cell only (the pass counter at r1 + 0x9B0 is 0), and pointers that stay in the store */
+    if (spu_ls_read32(ctx, r1 + 0x9B0u) || n < 2u || n > CELL_PASSES || ((sum | out) & 15u) ||
+        sum + n * 16u > SPU_LS_SIZE || out + n * 32u > SPU_LS_SIZE)
+        return;
+    uint64_t any = 0;
+    for (int r = 109; r <= 124; r++) {
+        uint64_t q[2];
+        memcpy(q, &ctx->gpr[r], 16);
+        any |= q[0] | q[1];
+    }
+    for (uint32_t i = 0; i < n * 16u; i += 8u) {
+        uint64_t s;
+        memcpy(&s, ctx->ls + sum + i, 8);
+        any |= s;
+    }
+    if (any) {
+        cell_count(&s_cell_off);
+        return;
+    }
+    cell_count(&s_cell_on);
+    t_cell_left = n - 1u;
+    t_cell_out = out;
+    t_cell_sum = sum;
+    if (mode != 1) return;   /* the check: every pass runs */
+    cell_step(&ctx->gpr[125], (n - 1u) * 16u);
+    cell_step(&ctx->gpr[100], (n - 1u) * 32u);
+    for (uint32_t i = 0; i < 16u; i += 4u) spu_ls_write32(ctx, r1 + 0x9B0u + i, n - 1u);
+}
+
+void gowa_g6_cell_6a90(spu_context* ctx)
+{
+    const uint32_t left = t_cell_left;
+    if (!left) return;
+    t_cell_left = 0;
+    uint8_t* const o = ctx->ls + t_cell_out;
+    const uint8_t* const last = o + left * 32u;
+    if (cell_mode() == 1) {
+        for (uint32_t i = 0; i < left; i++) memcpy(o + i * 32u, last, 32u);
+        return;
+    }
+    int bad = 0;
+    for (uint32_t i = 0; i < left; i++) bad |= memcmp(o + i * 32u, last, 32u);
+    for (uint32_t i = 0; i < (left + 1u) * 16u; i += 8u) {
+        uint64_t s;
+        memcpy(&s, ctx->ls + t_cell_sum + i, 8);
+        bad |= s != 0;
+    }
+    if (bad) cell_count(&s_cell_bad);
 }
