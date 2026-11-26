@@ -241,6 +241,7 @@ extern "C" uint64_t ps4_vm_committed_bytes(void);  // ps3kit runtime/platform/ps
 extern "C" uint32_t ps4_vm_fault_retries(void);    // ...and its first-touch races run again (v00.11)
 // ps3kit runtime/spu/spu_interp.c: the SPU code run by the interpreter since the last call (none lifted for it)
 extern "C" void spu_interp_report(char* out, size_t size, int top);
+extern "C" long long spu_coop_yields(void);   // ps3kit runtime/spu/spu_channels.c: SPU threads' turns given away
 
 // Sleeps the whole `ms` on the monotonic clock: the kit's profiler and thread dumps signal every thread, and a
 // signal ends sleep()/nanosleep() early (v00.07's status line came every few hundred ms instead of every 10 s,
@@ -315,6 +316,12 @@ void* status_thread(void*) {
         char interp[400];
         spu_interp_report(interp, sizeof interp, 6);
         printf("[ps4] status: %s\n", interp);
+        {   // the SPU threads' turns given away (SPU_YIELD_US) since the last status line
+            static long long last_yields;
+            const long long y = spu_coop_yields();
+            printf("[ps4] status: SPU threads gave their core away %lld times (SPU_YIELD_US)\n", y - last_yields);
+            last_yields = y;
+        }
         char spin[320];
         spin_report(spin, sizeof spin);
         printf("[ps4] status: %s\n", spin);
@@ -676,9 +683,17 @@ void* watchdog_thread(void*) {
             char line[320];
             snprintf(line, sizeof line, "[ps4] watchdog: %s: the threads into hang.log\n", reason);
             write_fd(1, line);
-            const int fd = open("/data/GOWA/hang.log", O_WRONLY | O_CREAT | O_APPEND, 0666);
+            // the kernel's view, then every thread's code address (the busy ones answer: what they run), then the
+            // guard's figures last: v00.16 froze with the guard itself stuck, and the watchdog waited for its table
+            // lock before it wrote any stack (the dump ended after the kernel view)
+            int fd = open("/data/GOWA/hang.log", O_WRONLY | O_CREAT | O_APPEND, 0666);
             if (fd >= 0) {
                 ps4_kstate_report(fd, reason, 1000);
+                close(fd);
+            }
+            ps4_dump_thread_stacks("/data/GOWA/hang.log", reason);
+            fd = open("/data/GOWA/hang.log", O_WRONLY | O_CREAT | O_APPEND, 0666);
+            if (fd >= 0) {
                 char cores[560];
                 ps4_guard_report(cores, sizeof cores, 16);
                 if (cores[0]) {
@@ -688,7 +703,6 @@ void* watchdog_thread(void*) {
                 }
                 close(fd);
             }
-            ps4_dump_thread_stacks("/data/GOWA/hang.log", reason);
             write_fd(1, "[ps4] watchdog: hang.log written\n");
             dumps++;
         }

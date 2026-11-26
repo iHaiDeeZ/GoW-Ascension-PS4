@@ -2074,8 +2074,54 @@ void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
     }
     spu_wrch_full(ctx, channel, &value);   /* by address: no copy of the value here */
 }
+/* Turns for SPU threads (2026-11-27, the PS4; God of War: Ascension v00.17). The PS4 gives threads of one priority
+ * no turns: a thread keeps its core until it blocks. An SPU program that polls (a DMA, a channel count, the
+ * decrementer, in a loop until another processor writes something) blocks never, so it keeps its core until what it
+ * waits for has run elsewhere -- and when the pollers hold every core, that never runs: four SPU task threads at 100%
+ * plus three SPU workers held all seven cores and the game froze for good, twice (v00.16, frames 3063 and 4501: the
+ * main PPU thread and the renderer stood ready with no core). Here an SPU thread that has run SPU_YIELD_US
+ * (default 2000) since its last turn gives its core away at its next MFC command, slow channel read or channel count:
+ * sched_yield, so a thread of its priority that waits for a core gets it and the SPU thread goes to the back of its
+ * priority's queue. Nobody waiting: the call returns at once. SPU_YIELD_US=0: off (as before). Not on other hosts:
+ * their schedulers give turns. */
+static volatile long long s_spu_yields;
+long long spu_coop_yields(void) { return __atomic_load_n(&s_spu_yields, __ATOMIC_RELAXED); }
+#if defined(__ORBIS__)
+extern unsigned long long ps3_qpc_us(void);
+static uint64_t s_spu_yield_ticks = ~0ull;   /* TSC ticks between turns; 0 off; ~0 not read yet */
+static SPU_THREAD_LOCAL uint64_t t_spu_turn;
+static __attribute__((noinline, cold)) void spu_coop_yield_init(void)
+{
+    const char* e = getenv("SPU_YIELD_US");
+    const long us = e ? atol(e) : 2000;
+    /* the TSC's rate against the runtime's microsecond clock, over 2 ms (once; a thread that comes here meanwhile
+     * measures too and stores the same) */
+    const unsigned long long u0 = ps3_qpc_us();
+    const uint64_t c0 = __builtin_ia32_rdtsc();
+    unsigned long long u1;
+    while ((u1 = ps3_qpc_us()) - u0 < 2000) {}
+    const uint64_t per_us = (__builtin_ia32_rdtsc() - c0) / (u1 - u0);
+    const uint64_t t = us > 0 && per_us ? (uint64_t)us * per_us : 0;
+    __atomic_store_n(&s_spu_yield_ticks, t, __ATOMIC_RELAXED);
+    fprintf(stderr, "[spu-yield] SPU threads give their core away every %ld us (TSC %llu ticks a us)%s\n",
+            us > 0 ? us : 0, (unsigned long long)per_us, t ? "" : ": off");
+}
+static inline void spu_coop_yield(void)
+{
+    uint64_t ticks = __atomic_load_n(&s_spu_yield_ticks, __ATOMIC_RELAXED);
+    if (__builtin_expect(ticks == ~0ull, 0)) { spu_coop_yield_init(); ticks = __atomic_load_n(&s_spu_yield_ticks, __ATOMIC_RELAXED); }
+    if (!ticks) return;
+    const uint64_t now = __builtin_ia32_rdtsc();
+    if (now - t_spu_turn < ticks) return;
+    if (t_spu_turn) { sched_yield(); __atomic_add_fetch(&s_spu_yields, 1, __ATOMIC_RELAXED); }
+    t_spu_turn = __builtin_ia32_rdtsc();
+}
+#else
+static inline void spu_coop_yield(void) {}
+#endif
 static __attribute__((noinline)) void spu_wrch_full(spu_context* ctx, uint32_t channel, const u128* pvalue)
 {
+    if (channel == MFC_Cmd) spu_coop_yield();
     const u128 value = *pvalue;
     /* SPU_CHHIST=1: which channels a job actually touches, and how often. A
      * worker that never issues an MFC command is either not being handed its
@@ -2386,6 +2432,7 @@ static u128 spu_rdch_real(spu_context* ctx, uint32_t channel)
 }
 static __attribute__((noinline)) u128 spu_rdch_full(spu_context* ctx, uint32_t channel)
 {
+    spu_coop_yield();
     { static int s_c = -1; if (s_c < 0) { const char* e = getenv("SPU_CHHIST"); s_c = e ? (atoi(e) > 0 ? atoi(e) : 2000) : 0; }
       if (s_c) { static unsigned long long r[128]; static unsigned long long n;
           r[channel & 127]++;
@@ -2489,6 +2536,7 @@ uint32_t spu_rchcnt(spu_context* ctx, uint32_t channel)
 }
 static uint32_t spu_rchcnt_real(spu_context* ctx, uint32_t channel)
 {
+    spu_coop_yield();
     /* SPU_WHOPOLLS=<n>: rchcnt/park accounting PER SPU, printed every n calls
      * with the pc each SPU is sitting at.
      *
