@@ -21,6 +21,19 @@ if(NOT CMAKE_GENERATOR MATCHES "Ninja" AND NOT DEFINED ENV{CMAKE_GENERATOR})
 endif()
 
 # ---------------------------------------------------------------------------
+# The PS4 eboot (GOWA_PS4, configured with ps4-kit's toolchain file): the kit's
+# runtime, link setup and eboot.bin step, included before any target exists
+# (its linker wraps apply process-wide). The app shell is ps4/gowa_ps4.cpp.
+# ---------------------------------------------------------------------------
+option(GOWA_PS4 "Build the PS4 eboot with ps4-kit" OFF)
+if(GOWA_PS4)
+    if(NOT DEFINED PS4_KIT_ROOT)
+        set(PS4_KIT_ROOT "$ENV{HOME}/ps4-kit")
+    endif()
+    include("${PS4_KIT_ROOT}/ps4-kit.cmake")
+endif()
+
+# ---------------------------------------------------------------------------
 # The two directories this project is built from
 # ---------------------------------------------------------------------------
 # PS3RECOMP_DIR is the toolkit checkout: include/, runtime/, libs/, tools/.
@@ -540,6 +553,17 @@ if(WIN32)
         dbghelp user32 gdi32 winmm dxguid d3d12 dxgi d3dcompiler)
     target_compile_definitions(RrcReplay PRIVATE _CRT_SECURE_NO_WARNINGS)
     set_target_properties(RrcReplay PROPERTIES LINKER_LANGUAGE CXX)
+endif()
+
+# ---------------------------------------------------------------------------
+# PS4: the app shell, the system libraries the runtime's PS4 backends call
+# (libScePad, sceAudioOut, the user service) and the kit's eboot.bin.
+# ---------------------------------------------------------------------------
+if(GOWA_PS4)
+    target_sources(${PROJECT_NAME} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/ps4/gowa_ps4.cpp")
+    target_include_directories(${PROJECT_NAME} PRIVATE "${PS4_KIT_DIR}/runtime")
+    target_link_libraries(${PROJECT_NAME} PRIVATE -lScePad -lSceUserService -lSceAudioOut)
+    ps4_kit_app(${PROJECT_NAME})
 endif()
 
 # ---------------------------------------------------------------------------

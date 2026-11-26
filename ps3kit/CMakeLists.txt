@@ -120,6 +120,12 @@ if(NOT MSVC)
         "SHELL:-include ${CMAKE_CURRENT_SOURCE_DIR}/runtime/platform/ps3_declspec.h")
 endif()
 
+# The PS4 (a game project that included ps4-kit.cmake first): the kit's runtime
+# API for the PS4 backends (ps4_kit.h: thread priorities, the CPU clock).
+if(DEFINED PS4_KIT_DIR)
+    target_include_directories(ps3recomp_runtime PRIVATE "${PS4_KIT_DIR}/runtime")
+endif()
+
 # HLE modules include their own headers
 target_include_directories(ps3recomp_runtime PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/libs/system"

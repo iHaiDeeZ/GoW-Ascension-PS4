@@ -215,6 +215,12 @@ s32 cellFiberPpuCreateFiber(CellFiber* fiber, CellFiberEntry entry,
         f->in_use = 0;
         return (s32)CELL_FIBER_ERROR_NOMEM;
     }
+#elif defined(__ORBIS__)
+    /* The PS4's C library has no makecontext, and God of War: Ascension
+     * imports no cellFiber function: no fiber is made there. */
+    f->in_use = 0;
+    printf("[cellFiber] CreateFiber: fibers are not available on the PS4\n");
+    return (s32)CELL_FIBER_ERROR_NOMEM;
 #else
     f->stack = (u8*)malloc(f->stack_size);
     if (!f->stack) {

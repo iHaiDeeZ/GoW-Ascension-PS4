@@ -62,6 +62,14 @@
  * compile-time constant there, so this is only ever evaluated at run time. */
 #if defined(__linux__)
 #  define PS3_SUSPEND_SIGNAL (SIGRTMIN + 4)
+#elif defined(__ORBIS__)
+/* The PS4 (FreeBSD's signal numbers: SIGRTMIN 65). The Linux path below is
+ * taken: a handler that saves the frame and parks on a semaphore. SIGUSR2 is
+ * the ps4-kit sampler's, so a real-time signal here too. */
+#  define PS3_SUSPEND_SIGNAL (SIGRTMIN + 4)
+#endif
+#ifndef MAP_NORESERVE
+#  define MAP_NORESERVE 0   /* FreeBSD (the PS4) has none: a reservation never takes memory there */
 #endif
 
 /* ---------------------------------------------------------------------------

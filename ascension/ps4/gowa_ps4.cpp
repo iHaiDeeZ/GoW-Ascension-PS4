@@ -1,0 +1,120 @@
+// God of War: Ascension on the PS4: the app's shell around ps3recomp's boot harness.
+//
+// What main() needs there and a PC passes it: the PPU ELF to boot (main gets no arguments on the PS4),
+// the game's folders, the runtime's defaults for this console, and logs in a file.
+//
+//   /app0/game/PS3_GAME/...      the game inside a full package, or else
+//   /data/GOWA/game/PS3_GAME/... the game put there once (scripts/upload-game.py)
+//     .../USRDIR/EBOOT.ELF       the European 1.00 executable the port is built from (tools/us_to_eu.py)
+//   /data/GOWA/hdd0              /dev_hdd0 (saves, the game's installed data)
+//   /data/GOWA/hdd1              /dev_hdd1 (the game's cache)
+//   /data/GOWA/logs/gowa.log     this run's log (gowa.prev.log: the run before)
+//   /data/GOWA/env.txt           optional NAME=value lines, set before the defaults (a test switch
+//                                without a rebuild)
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "ps4_kit.h"
+#include "ps4_kit_diag.h"
+
+// The kit's crash log, boot trace and hang reports go to the app's own folder.
+PS4_DIAG_DATA_DIR("/data/GOWA");
+
+namespace {
+
+constexpr const char* kData = "/data/GOWA";
+
+bool exists(const char* path) {
+    struct stat st;
+    return stat(path, &st) == 0;
+}
+
+void make_dir(const char* path) {
+    if (mkdir(path, 0777) != 0 && errno != EEXIST) fprintf(stderr, "[ps4] mkdir %s: %s\n", path, strerror(errno));
+}
+
+// Every line of env.txt is NAME=value; '#' starts a comment. Values set there win over the defaults
+// below (setenv with overwrite 0 there).
+void load_env_file(const char* path) {
+    FILE* f = fopen(path, "r");
+    if (!f) return;
+    char line[1024];
+    int n = 0;
+    while (fgets(line, sizeof line, f)) {
+        char* s = line;
+        while (*s == ' ' || *s == '\t') s++;
+        if (*s == '#' || *s == '\n' || *s == '\r' || !*s) continue;
+        char* eq = strchr(s, '=');
+        if (!eq) continue;
+        *eq = 0;
+        char* v = eq + 1;
+        size_t len = strlen(v);
+        while (len && (v[len - 1] == '\n' || v[len - 1] == '\r' || v[len - 1] == ' ')) v[--len] = 0;
+        setenv(s, v, 1);
+        printf("[ps4] env.txt: %s=%s\n", s, v);
+        n++;
+    }
+    fclose(f);
+    printf("[ps4] env.txt: %d setting(s)\n", n);
+}
+
+void set_default(const char* name, const char* value) { setenv(name, value, 0); }
+
+// The log: stdout and stderr both into one file, line-buffered so a kill loses at most a line.
+void open_log() {
+    char path[256], prev[256];
+    snprintf(path, sizeof path, "%s/logs/gowa.log", kData);
+    snprintf(prev, sizeof prev, "%s/logs/gowa.prev.log", kData);
+    if (exists(path)) {
+        unlink(prev);
+        rename(path, prev);
+    }
+    if (freopen(path, "w", stdout)) {
+        setvbuf(stdout, nullptr, _IOLBF, 0);
+        dup2(fileno(stdout), fileno(stderr));
+        setvbuf(stderr, nullptr, _IOLBF, 0);
+    }
+    const time_t now = time(nullptr);
+    printf("[ps4] God of War: Ascension (PS4) log, %s", ctime(&now));
+    printf("[ps4] CPU %u MHz\n", ps4_kit_cpu_mhz());
+}
+
+}  // namespace
+
+// The heap (before any constructor runs: fields only). The guest's own memory is not in it: ps4_vm.c
+// maps that from direct memory as the game touches it.
+extern "C" void ps4_kit_configure_heap(ps4_kit_heap_options* o) {
+    o->log_tag = "gowa";
+    o->source_order = PS4_KIT_HEAP_DIRECT_FIRST;
+    o->direct_max = 1024u << 20;
+}
+
+extern "C" const char* ps4_app_startup(void) {
+    make_dir(kData);
+    make_dir("/data/GOWA/logs");
+    make_dir("/data/GOWA/hdd0");
+    make_dir("/data/GOWA/hdd1");
+    open_log();
+    load_env_file("/data/GOWA/env.txt");
+
+    set_default("PS3_HDD0_ROOT", "/data/GOWA/hdd0");
+    set_default("PS3_HDD1_ROOT", "/data/GOWA/hdd1");
+
+    static const char* const kElfs[] = {
+        "/app0/game/PS3_GAME/USRDIR/EBOOT.ELF",
+        "/data/GOWA/game/PS3_GAME/USRDIR/EBOOT.ELF",
+    };
+    for (const char* elf : kElfs) {
+        if (exists(elf)) {
+            printf("[ps4] booting %s\n", elf);
+            return elf;
+        }
+    }
+    printf("[ps4] the game is in neither /app0/game nor /data/GOWA/game (PS3_GAME/USRDIR/EBOOT.ELF)\n");
+    return nullptr;
+}

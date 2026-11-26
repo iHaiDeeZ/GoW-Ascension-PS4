@@ -31,6 +31,12 @@
 #include "../ppu_tls.h"
 #include "../../platform/win32_compat.h"      /* Sleep, GetTickCount64, threads on POSIX */
 #include "../../platform/win32_backtrace.h"   /* RtlCaptureStackBackTrace / GetModuleHandleA on POSIX */
+#if defined(__ORBIS__)
+#include "../../platform/ps4_vm.h"   /* the guest window and its commit on touch */
+/* The title's PS4 shell (a port's ps4/ folder): data folders, logs and
+ * defaults, then the PPU ELF to boot, as main() gets no arguments there. */
+extern "C" const char* ps4_app_startup(void);
+#endif
 /* The lifted ppu_recomp.h already defines `struct ppu_context` (identical to
  * runtime/ppu/ppu_context.h by design -- "keep the two in sync"). A syscall
  * header included later (sys_ppu_thread.h -> lv2_syscall_table.h -> ppu_context.h)
@@ -1370,6 +1376,9 @@ int main(int argc, char** argv)
         if (eq) *flag = eq + 1;
         else if (i + 1 < argc) *flag = argv[++i];
     }
+#if defined(__ORBIS__)
+    if (!elf) elf = ps4_app_startup();
+#endif
     if (!elf) {
         printf("usage: %s <PPU ELF> [--username NAME] [--psnr host[:port]]\n", argv[0]);
         return 2;
@@ -1452,6 +1461,15 @@ int main(int argc, char** argv)
     ppu_vm_size = 0;   /* full 32-bit space backed -> OOB guard unnecessary */
     /* SPU_WTRACE=<lo>-<hi>: record every write into that guest range
      * (runtime/spu/spu_wtrace.c); the title's defaults are set by now. */
+    spu_wtrace_init(ppu_prof_resolve_host);
+#elif defined(__ORBIS__)
+    /* The PS4: as Windows -- the full 4 GB reserved (4 GB aligned) and its
+     * pages backed with direct memory on first touch (runtime/platform/ps4_vm.c),
+     * so no access needs a bounds check. A flat calloc of the guest space, the
+     * other POSIX hosts' way, cannot be had there. */
+    vm_base = ps4_vm_reserve();
+    if (vm_base) ps4_vm_install_fault_commit(vm_base);
+    ppu_vm_size = 0;
     spu_wtrace_init(ppu_prof_resolve_host);
 #else
     vm_base = (uint8_t*)calloc(1, 0xE0000000u);

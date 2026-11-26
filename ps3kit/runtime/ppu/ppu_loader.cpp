@@ -195,9 +195,17 @@ static void ps3_guest_ptr_fault(int sig, siginfo_t* si, void* uctx)
     sigaction(sig, &dfl, NULL);
 }
 
+#ifndef MAP_NORESERVE
+#  define MAP_NORESERVE 0   /* FreeBSD (the PS4) has none */
+#endif
 extern "C" void ps3_install_guest_ptr_trap(void)
 {
     if (getenv("PS3_NO_GUEST_PTR_TRAP")) return;
+#if defined(__ORBIS__)
+    /* Not on the PS4: the eboot itself and libkernel live in the low 4 GB, and
+     * an anonymous mmap there would be backed by the app's flexible memory. */
+    return;
+#endif
 
     /* Leave the chunk holding the program break alone. Reserving the space just
      * above it would stop brk from ever growing and silently push every small

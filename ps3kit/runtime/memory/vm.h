@@ -30,6 +30,10 @@
   #include <signal.h>
   #include <unistd.h>
 #endif
+#if defined(__ORBIS__)
+  /* The PS4: the window is direct memory mapped in as it is committed. */
+  #include "../platform/ps4_vm.h"
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -97,6 +101,8 @@ static inline uint32_t vm_host_page_size(void)
 {
 #ifdef _WIN32
     return VM_PAGE_SIZE;
+#elif defined(__ORBIS__)
+    return 0x4000u;   /* 16 KiB; the C library's sysconf answers its own compiled-in 4096 */
 #else
     static uint32_t s_page = 0;
     if (!s_page) {
@@ -122,6 +128,9 @@ extern uint8_t* vm_base;
 /* mprotect over the host pages covering [addr, addr+size). */
 static inline int vm__mprotect_pages(uint32_t addr, uint32_t size, int prot)
 {
+#if defined(__ORBIS__)
+    return ps4_vm_protect(vm_base, addr, size, prot);
+#endif
     uint64_t pg = vm_host_page_size();
     uint64_t a0 = (uint64_t)addr & ~(pg - 1u);
     uint64_t a1 = ((uint64_t)addr + size + pg - 1u) & ~(pg - 1u);
@@ -204,6 +213,17 @@ static inline int32_t vm_init(void)
         return CELL_ENOMEM;
     }
 
+#elif defined(__ORBIS__)
+    /* ps4_vm.c: the window reserved, then main memory and the stack region
+     * backed with direct memory (zeroed there). */
+    vm_base = ps4_vm_reserve();
+    if (!vm_base) return CELL_ENOMEM;
+    if (ps4_vm_commit(vm_base, VM_MAIN_MEM_BASE, VM_MAIN_MEM_SIZE) != 0 ||
+        ps4_vm_commit(vm_base, VM_STACK_BASE, VM_STACK_REGION) != 0) {
+        vm_base = NULL;
+        return CELL_ENOMEM;
+    }
+    return CELL_OK;
 #else /* POSIX */
     /* Over-map and trim: ask for twice the space, keep the 4 GB aligned window
      * inside it, and give the head and tail back. mmap can hand back part of a
@@ -265,6 +285,8 @@ static inline void vm_shutdown(void)
 
 #ifdef _WIN32
     VirtualFree(vm_base, 0, MEM_RELEASE);
+#elif defined(__ORBIS__)
+    /* Kept: the process ends with it, and its direct memory goes back then. */
 #else
     munmap(vm_base, (size_t)VM_TOTAL_SIZE);
 #endif
@@ -283,6 +305,9 @@ static inline int32_t vm_commit(uint32_t addr, uint32_t size)
 
 #ifdef _WIN32
     if (!VirtualAlloc(vm_base + addr, size, MEM_COMMIT, PAGE_READWRITE))
+        return CELL_ENOMEM;
+#elif defined(__ORBIS__)
+    if (ps4_vm_commit(vm_base, addr, size) != 0)
         return CELL_ENOMEM;
 #else
     if (vm__mprotect_pages(addr, size, PROT_READ | PROT_WRITE) != 0)
