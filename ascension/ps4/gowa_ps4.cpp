@@ -242,11 +242,16 @@ __attribute__((constructor(200))) void gowa_early() {
     //     the four full and ~2 lanes of work queued. The lab's "pool 6" lets them in live (they take only cores no
     //     thread at 700 wants; the four keep the work going whatever they get), "pool 4" parks them again. ZP_ACTIVE=6
     //     in env.txt: from the start.
+    //   v00.19: five run, the fifth at the game's level (ZP_ACTIVE=5, ZP_PRIO=0; the lab's "pool 5 0"). On the Pro
+    //     (v00.18, Boost Mode) four ran 4.4 fps with SPU work queued for a worker ~9 s of every 30 s of the six
+    //     lanes, five 5.0 fps with ~4.8 s; six froze within a minute: SPU threads on every core and 33 threads
+    //     ready behind them, the starvation guard blocked in scePthreadSetprio. That is what v00.19's SPU sleeps
+    //     (SPU_YIELD_SLEEP) and the guard's rtprio_thread (ps4-kit) are for; "pool 6 0" tries six again.
     set_default("ZP_THREADS", "6");
     set_default("ZP_MUX", "1");
-    set_default("ZP_ACTIVE", "4");
+    set_default("ZP_ACTIVE", "5");
     set_default("ZP_PRIO_FROM", "4");
-    set_default("ZP_PRIO", "-1");
+    set_default("ZP_PRIO", "0");
 
     // New pipelines: the renderer's "floor zero" (its default) holds a frame until every pipeline its draws need is
     // built. v00.07/v00.08 turned it off (LD_FLOOR_ZERO=0: a draw whose pipeline was building was left out) and the
@@ -283,6 +288,7 @@ extern "C" uint32_t ps4_vm_fault_retries(void);    // ...and its first-touch rac
 // ps3kit runtime/spu/spu_interp.c: the SPU code run by the interpreter since the last call (none lifted for it)
 extern "C" void spu_interp_report(char* out, size_t size, int top);
 extern "C" long long spu_coop_yields(void);   // ps3kit runtime/spu/spu_channels.c: SPU threads' turns given away
+extern "C" long long spu_coop_sleeps(void);   // ...of them with a 50 us sleep (v00.19)
 
 // Sleeps the whole `ms` on the monotonic clock: the kit's profiler and thread dumps signal every thread, and a
 // signal ends sleep()/nanosleep() early (v00.07's status line came every few hundred ms instead of every 10 s,
@@ -358,10 +364,12 @@ void* status_thread(void*) {
         spu_interp_report(interp, sizeof interp, 6);
         printf("[ps4] status: %s\n", interp);
         {   // the SPU threads' turns given away (SPU_YIELD_US) since the last status line
-            static long long last_yields;
-            const long long y = spu_coop_yields();
-            printf("[ps4] status: SPU threads gave their core away %lld times (SPU_YIELD_US)\n", y - last_yields);
+            static long long last_yields, last_sleeps;
+            const long long y = spu_coop_yields(), s = spu_coop_sleeps();
+            printf("[ps4] status: SPU threads gave their core away %lld times (SPU_YIELD_US), %lld of them with a "
+                   "50 us sleep (SPU_YIELD_SLEEP)\n", y - last_yields, s - last_sleeps);
             last_yields = y;
+            last_sleeps = s;
         }
         char spin[320];
         spin_report(spin, sizeof spin);

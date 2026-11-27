@@ -2083,17 +2083,28 @@ void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
  * (default 2000) since its last turn gives its core away at its next MFC command, slow channel read or channel count:
  * sched_yield, so a thread of its priority that waits for a core gets it and the SPU thread goes to the back of its
  * priority's queue. Nobody waiting: the call returns at once. SPU_YIELD_US=0: off (as before). Not on other hosts:
- * their schedulers give turns. */
-static volatile long long s_spu_yields;
+ * their schedulers give turns.
+ * v00.19: sched_yield hands the core only to a thread queued on that same core, and the kernel queues a thread that
+ * becomes ready on some core of its choosing: six SPU workers on the Pro left 33 threads ready behind other cores
+ * for good (the main PPU thread among them) while the SPU threads yielded among themselves. So every
+ * SPU_YIELD_SLEEP-th turn (default 8: every ~16 ms) is a 50 us sleep instead: the core goes idle unless its own
+ * queue has a thread, and an idle core takes a thread from another core's queue. SPU_YIELD_SLEEP=0: yields only. */
+static volatile long long s_spu_yields, s_spu_sleeps;
 long long spu_coop_yields(void) { return __atomic_load_n(&s_spu_yields, __ATOMIC_RELAXED); }
+long long spu_coop_sleeps(void) { return __atomic_load_n(&s_spu_sleeps, __ATOMIC_RELAXED); }
 #if defined(__ORBIS__)
 extern unsigned long long ps3_qpc_us(void);
 static uint64_t s_spu_yield_ticks = ~0ull;   /* TSC ticks between turns; 0 off; ~0 not read yet */
+static unsigned s_spu_sleep_every = 8;       /* every Nth turn a 50 us sleep (SPU_YIELD_SLEEP; 0 never) */
+static int s_spu_yield_said;
 static SPU_THREAD_LOCAL uint64_t t_spu_turn;
+static SPU_THREAD_LOCAL unsigned t_spu_turns;
 static __attribute__((noinline, cold)) void spu_coop_yield_init(void)
 {
     const char* e = getenv("SPU_YIELD_US");
     const long us = e ? atol(e) : 2000;
+    const char* se = getenv("SPU_YIELD_SLEEP");
+    const long every = se ? atol(se) : 8;
     /* the TSC's rate against the runtime's microsecond clock, over 2 ms (once; a thread that comes here meanwhile
      * measures too and stores the same) */
     const unsigned long long u0 = ps3_qpc_us();
@@ -2102,18 +2113,31 @@ static __attribute__((noinline, cold)) void spu_coop_yield_init(void)
     while ((u1 = ps3_qpc_us()) - u0 < 2000) {}
     const uint64_t per_us = (__builtin_ia32_rdtsc() - c0) / (u1 - u0);
     const uint64_t t = us > 0 && per_us ? (uint64_t)us * per_us : 0;
-    __atomic_store_n(&s_spu_yield_ticks, t, __ATOMIC_RELAXED);
-    fprintf(stderr, "[spu-yield] SPU threads give their core away every %ld us (TSC %llu ticks a us)%s\n",
-            us > 0 ? us : 0, (unsigned long long)per_us, t ? "" : ": off");
+    s_spu_sleep_every = every > 0 ? (unsigned)every : 0;
+    __atomic_store_n(&s_spu_yield_ticks, t, __ATOMIC_RELEASE);
+    if (!__atomic_exchange_n(&s_spu_yield_said, 1, __ATOMIC_RELAXED))   /* one line, whoever measured */
+        fprintf(stderr, "[spu-yield] SPU threads give their core away every %ld us (TSC %llu ticks a us)%s; "
+                "every %u-th time a 50 us sleep (SPU_YIELD_SLEEP)\n",
+                us > 0 ? us : 0, (unsigned long long)per_us, t ? "" : ": off", s_spu_sleep_every);
 }
 static inline void spu_coop_yield(void)
 {
-    uint64_t ticks = __atomic_load_n(&s_spu_yield_ticks, __ATOMIC_RELAXED);
-    if (__builtin_expect(ticks == ~0ull, 0)) { spu_coop_yield_init(); ticks = __atomic_load_n(&s_spu_yield_ticks, __ATOMIC_RELAXED); }
+    uint64_t ticks = __atomic_load_n(&s_spu_yield_ticks, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(ticks == ~0ull, 0)) { spu_coop_yield_init(); ticks = __atomic_load_n(&s_spu_yield_ticks, __ATOMIC_ACQUIRE); }
     if (!ticks) return;
     const uint64_t now = __builtin_ia32_rdtsc();
     if (now - t_spu_turn < ticks) return;
-    if (t_spu_turn) { sched_yield(); __atomic_add_fetch(&s_spu_yields, 1, __ATOMIC_RELAXED); }
+    if (t_spu_turn) {
+        if (s_spu_sleep_every && ++t_spu_turns >= s_spu_sleep_every) {
+            t_spu_turns = 0;
+            const struct timespec ts = {0, 50000};
+            nanosleep(&ts, NULL);
+            __atomic_add_fetch(&s_spu_sleeps, 1, __ATOMIC_RELAXED);
+        } else {
+            sched_yield();
+        }
+        __atomic_add_fetch(&s_spu_yields, 1, __ATOMIC_RELAXED);
+    }
     t_spu_turn = __builtin_ia32_rdtsc();
 }
 #else
