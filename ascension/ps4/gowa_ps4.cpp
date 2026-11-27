@@ -80,6 +80,46 @@ void load_env_file(const char* path) {
 
 void set_default(const char* name, const char* value) { setenv(name, value, 0); }
 
+// The PS4 Pro (v00.18). The game runs in the Pro's PS4 mode: no NEO flag in param.sfo (ps4-kit make-pkg.sh), because
+// NEO mode hands the app the Pro's own GPU (36 compute units, its own tiling) and the kit's RADV describes only the
+// PS4's (Liverpool, gfx7: 18 CUs, 2 shader engines, 8 pipes); ports that set it froze. NEO mode would add nothing here
+// anyway: the GPU is a few percent busy and the CPU gets no more there than in Boost Mode. Boost Mode
+// (Settings > System) runs the CPU at 2.13 GHz instead of 1.6 for an app without the flag: a third more for the SPU
+// work that limits this game. The log says which console and clock it found; a Pro without Boost Mode also gets a
+// system notification (the console's own popup: the game's on-screen text does not render on the PS4 yet).
+extern "C" int32_t sceKernelHasNeoMode(void);
+extern "C" int32_t sceKernelIsNeoMode(void);
+extern "C" int32_t sceKernelSendNotificationRequest(int32_t device, void* request, size_t size, int32_t blocking);
+
+struct ps4_notification {   // libkernel's (OpenOrbis' OrbisNotificationRequest): the text at byte 45
+    int32_t type, req_id, priority, msg_id, target_id, user_id, unk1, unk2, app_id, error_num, unk3;
+    unsigned char use_icon_image_uri;
+    char message[1024];
+    char icon_uri[1024];
+    char unk[1024];
+};
+
+void ps4_notify(const char* text) {
+    static ps4_notification n;   // 3 KiB: not on the constructor's stack
+    memset(&n, 0, sizeof n);
+    n.target_id = -1;
+    snprintf(n.message, sizeof n.message, "%s", text);
+    sceKernelSendNotificationRequest(0, &n, sizeof n, 0);
+}
+
+void pro_check() {
+    const int pro = sceKernelHasNeoMode();
+    const int neo = sceKernelIsNeoMode();
+    const unsigned mhz = ps4_kit_cpu_mhz();
+    const bool boost = mhz >= 1900;   // ~1600 on a PS4 or a Pro without Boost Mode, ~2130 with it
+    printf("[ps4] console: %s%s, CPU %u MHz%s\n", pro ? "PS4 Pro" : "PS4", neo ? " in NEO mode" : "", mhz,
+           !pro ? "" : boost ? " (Boost Mode on)" : " (Boost Mode OFF: Settings > System > Boost Mode gives 2.13 GHz)");
+    const char* e = getenv("GOWA_BOOST_HINT");
+    if (pro && !boost && !(e && e[0] == '0'))
+        ps4_notify("God of War: Ascension runs faster with Boost Mode on (Settings > System > Boost Mode): "
+                   "the CPU is at 1.6 GHz instead of 2.13 GHz.");
+}
+
 // The log: stdout and stderr both into one file, line-buffered so a kill loses at most a line. Not
 // freopen: musl's moves the new file onto the stream's descriptor with dup3, which the PS4's kernel
 // lacks; v00.01's freopen created gowa.log and failed, and the whole log went nowhere. open + dup2, as
@@ -105,6 +145,7 @@ void open_log() {
     const time_t now = time(nullptr);
     printf("[ps4] God of War: Ascension (PS4) log, %s", ctime(&now));
     printf("[ps4] CPU %u MHz\n", ps4_kit_cpu_mhz());
+    pro_check();
 }
 
 // Before main and the runtime's own static constructors (their prints land in the log too), after the
