@@ -311,8 +311,50 @@ if(PORT_ENABLE_SPU)
         file(GLOB SPU_HOST_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/host/spu/*.c")
         # one EDGE_HLE merged copy: edge_hle_merged.c from src/spu, edge_hle_merged_wb.c from src/spu-wb
         list(FILTER SPU_HOST_SOURCES EXCLUDE REGEX "/edge_hle_merged(_wb)?\\.c$")
-        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/host/spu/edge_hle.c")
-            list(APPEND SPU_HOST_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/host/spu/${_edge_hle_merged}")
+        # The lift-derived files below are made from YOUR lift at configure and are git-ignored: nothing translated
+        # from the game is kept in this repository.
+        find_package(Python3 COMPONENTS Interpreter QUIET)
+        # The SCREAM audio modules' indirect-branch loops (edge_gowa/ibl_*.h) and General6's noise body
+        # (edge_gowa/nz_0be5cb89a80c_gen.h): native code generated from the lifted functions
+        # (host/spu/edge_gowa/tests/gen_ibloop.py, gen_nz.py; tests/run_ibloops.sh and run_nz.sh check them).
+        set(_eg "${CMAKE_CURRENT_SOURCE_DIR}/host/spu/edge_gowa")
+        set(_plain_spu "${CMAKE_CURRENT_SOURCE_DIR}/src/spu")
+        set(_ibl_sa_mod "jobmod_31107645db58_e16A80")
+        set(_ibl_sm_mod "jobmod_3a88c1cb87a9_e11A08")
+        set(_ibl_sa_fn 00019E80 0001A300 0001F000 0001F140 0001A100 0001A740 00019340 0001EE40 00019500 000196C0)
+        set(_ibl_sm_fn 00014500 00014080 00014E40 00013F00 0001A1C0 0001A080 00014B80 00014280 00019EC0)
+        foreach(_ibl sa sm)
+            if(_ibl STREQUAL "sa")
+                set(_m "${_ibl_sa_mod}")
+                set(_fns ${_ibl_sa_fn})
+                set(_h "ibl_31107645db58.h")
+            else()
+                set(_m "${_ibl_sm_mod}")
+                set(_fns ${_ibl_sm_fn})
+                set(_h "ibl_3a88c1cb87a9.h")
+            endif()
+            if(EXISTS "${_plain_spu}/${_m}/spu_recomp.c" AND Python3_Interpreter_FOUND)
+                execute_process(
+                    COMMAND "${Python3_EXECUTABLE}" "${_eg}/tests/gen_ibloop.py" header "${_plain_spu}/${_m}/spu_recomp.c"
+                            "${_m}" "ibl_${_ibl}" ${_fns}
+                    OUTPUT_FILE "${_eg}/${_h}.tmp" RESULT_VARIABLE _ibl_rc ERROR_VARIABLE _ibl_err)
+                if(NOT _ibl_rc EQUAL 0)
+                    message(FATAL_ERROR "edge_gowa/${_h} could not be made from the lift: ${_ibl_err}")
+                endif()
+                configure_file("${_eg}/${_h}.tmp" "${_eg}/${_h}" COPYONLY)
+                file(REMOVE "${_eg}/${_h}.tmp")
+            endif()
+        endforeach()
+        if(EXISTS "${_plain_spu}/jobmod_0be5cb89a80c_e41E8/spu_recomp.c" AND Python3_Interpreter_FOUND)
+            execute_process(
+                COMMAND "${Python3_EXECUTABLE}" "${_eg}/tests/gen_nz.py"
+                        "${_plain_spu}/jobmod_0be5cb89a80c_e41E8/spu_recomp.c" "${_eg}/nz_0be5cb89a80c_gen.h.tmp"
+                RESULT_VARIABLE _nz_rc OUTPUT_QUIET ERROR_VARIABLE _nz_err)
+            if(NOT _nz_rc EQUAL 0)
+                message(FATAL_ERROR "edge_gowa/nz_0be5cb89a80c_gen.h could not be made from the lift: ${_nz_err}")
+            endif()
+            configure_file("${_eg}/nz_0be5cb89a80c_gen.h.tmp" "${_eg}/nz_0be5cb89a80c_gen.h" COPYONLY)
+            file(REMOVE "${_eg}/nz_0be5cb89a80c_gen.h.tmp")
         endif()
         list(APPEND SPU_SOURCES ${SPU_HOST_SOURCES})
         # EDGE_HLE (host/spu/edge_hle.h): host/spu/edge_hle_merged.c is a copy of module 218's lift, hooks included,
@@ -339,6 +381,20 @@ if(PORT_ENABLE_SPU)
                 set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/host/spu/edge_hle.c"
                              APPEND PROPERTY COMPILE_DEFINITIONS EDGE_HLE_STALE=1)
             endif()
+        endif()
+        # No merged copy at all (no lift of module 218, no python3): an empty table, EDGE_HLE stays off.
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/host/spu/edge_hle.c")
+            if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/host/spu/${_edge_hle_merged}")
+                file(WRITE "${CMAKE_CURRENT_SOURCE_DIR}/host/spu/${_edge_hle_merged}"
+                     "/* Made by CMakeLists.txt: no lift to merge (EDGE_HLE stays off). */\n"
+                     "#include \"edge_hle.h\"\n"
+                     "const edge_hle_stub g_edge_hle_stubs[] = { { 0, 0, 0 } };\n"
+                     "const int g_edge_hle_nstubs = 0;\nconst int g_edge_hle_nfuncs = 0;\n"
+                     "const char g_edge_hle_src_hash[] = \"none\";\n")
+                set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/host/spu/edge_hle.c"
+                             APPEND PROPERTY COMPILE_DEFINITIONS EDGE_HLE_STALE=1)
+            endif()
+            list(APPEND SPU_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/host/spu/${_edge_hle_merged}")
         endif()
         # Extra native SPU sources for a private build (;-separated full paths).
         set(ASCENSION_EXTRA_SPU_SOURCES "" CACHE STRING "Extra native SPU sources (;-separated)")

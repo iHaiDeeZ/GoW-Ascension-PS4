@@ -26,3 +26,9 @@ keys.txt
 /discord/
 /server/*
 !/server/README.md
+# Made from YOUR lift at configure (CMakeLists.txt): translated game code, never committed.
+/host/spu/edge_hle_merged.c
+/host/spu/edge_hle_merged_wb.c
+/host/spu/edge_gowa/ibl_31107645db58.h
+/host/spu/edge_gowa/ibl_3a88c1cb87a9.h
+/host/spu/edge_gowa/nz_0be5cb89a80c_gen.h
