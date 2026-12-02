@@ -41,7 +41,12 @@
 
 extern void jobmod_0be5cb89a80c_e41E8_spu_func_00004930(spu_context* ctx);
 
-static SPU_THREAD_LOCAL int t_g6_guard;
+/* per SPU thread: the check's guard and the calls not yet added to the totals (v00.52: one shared counter for every
+ * call, 7 SPU threads adding to it, cost ~1% of all the PS5 process's CPU at a save where the noise runs: the lock add
+ * waiting on the line; now each thread adds its count every G6_BATCH calls) */
+#define G6_BATCH 4096u
+typedef struct g6_tls { int guard; uint32_t n_zero, n_other; } g6_tls;
+static SPU_THREAD_LOCAL g6_tls t_g6;
 static volatile long long s_g6_zero, s_g6_other, s_g6_bad;
 
 static int g6_mode(void)
@@ -56,10 +61,12 @@ static int g6_mode(void)
     return v;
 }
 
-static void g6_count(volatile long long* c)
+static void g6_count(volatile long long* c, uint32_t* local)
 {
-    const long long n = __atomic_add_fetch(c, 1, __ATOMIC_RELAXED);
-    if (!(n & ((1LL << 25) - 1)))
+    if (++*local < G6_BATCH) return;
+    *local = 0;
+    const long long n = __atomic_add_fetch(c, (long long)G6_BATCH, __ATOMIC_RELAXED);
+    if (!(n & ((1LL << 25) - 1)))   /* G6_BATCH divides 2^25: every 2^25 calls of a kind, as before */
         fprintf(stderr, "[g6-noise] %lld calls with zero arguments, %lld with others; %lld of the zero ones not 0\n",
                 s_g6_zero, s_g6_other, s_g6_bad);
 }
@@ -67,7 +74,8 @@ static void g6_count(volatile long long* c)
 /* 1: the call is done (r3 = 0); 0: run the routine. */
 int gowa_g6_noise_4930(spu_context* ctx)
 {
-    if (t_g6_guard) return 0;
+    g6_tls* const tl = &t_g6;
+    if (tl->guard) return 0;
     const int mode = g6_mode();
     if (!mode) return 0;
     uint64_t q[8];
@@ -76,10 +84,10 @@ int gowa_g6_noise_4930(spu_context* ctx)
     memcpy(&q[4], &ctx->gpr[5], 16);
     memcpy(&q[6], &ctx->gpr[6], 16);
     if (q[0] | q[1] | q[2] | q[3] | q[4] | q[5] | q[6] | q[7]) {
-        g6_count(&s_g6_other);
+        g6_count(&s_g6_other, &tl->n_other);
         return 0;
     }
-    g6_count(&s_g6_zero);
+    g6_count(&s_g6_zero, &tl->n_zero);
     if (mode == 1) {
         memset(&ctx->gpr[3], 0, sizeof ctx->gpr[3]);
         return 1;
@@ -87,13 +95,13 @@ int gowa_g6_noise_4930(spu_context* ctx)
     /* the check: the routine itself, as its call sites call it */
     const uint32_t link = ctx->gpr[0]._u32[0];
     const int32_t si = (int32_t)ctx->image_id;
-    t_g6_guard = 1;
+    tl->guard = 1;
     ctx->host_depth++;
     jobmod_0be5cb89a80c_e41E8_spu_func_00004930(ctx);
     spu_drain_call(ctx, link);
     ctx->host_depth--;
     spu_img_restore(ctx, si);
-    t_g6_guard = 0;
+    t_g6.guard = 0;
     uint64_t r[2];
     memcpy(r, &ctx->gpr[3], 16);
     if (r[0] | r[1]) __atomic_add_fetch(&s_g6_bad, 1, __ATOMIC_RELAXED);

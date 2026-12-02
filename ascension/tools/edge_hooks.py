@@ -47,6 +47,7 @@ G6 = "jobmod_1bdd67b54c3b_e7F60"   # the joints job (v00.28)
 SA = "jobmod_31107645db58_e16A80"   # SCREAM aux, the audio mixer (v00.34)
 SM = "jobmod_3a88c1cb87a9_e11A08"   # SCREAM mp3, the decoder (v00.34)
 BF = "jobmod_bf8bf67dc387_e6978"   # (v00.35: its 0x4048, boxes against five-plane records)
+NZ = "jobmod_0be5cb89a80c_e41E8"   # General6's noise job (v00.52: its noise body 0x4AB0)
 MARK = "/* EDGE_NATIVE */"
 LOOPMARK = "/* LOOPREGS */"
 INC_AFTER = '#include "../../runtime/spu/spu_helpers.h"'
@@ -228,6 +229,15 @@ HOOKS = [
     # and kept per SPU context, positions two at a time; tests/run_pl74e.sh: bit for bit theirs, 1.35x). An entry hook
     # placed after theirs in this list, so before theirs in the code: GOWA_EDGE_OFF=pl74EF90/R brings theirs back ----
     P("pl74EF90/R", 0x74EF90, "edge_gowa/pl74e_rapido.h", "pl74e_r_nativo", 0x4A0),
+    # ---- v00.52: General6's noise job (0be5cb89a80c), ours (edge_gowa/nz_0be5cb89a80c.h; tests/run_nz.sh): 0x4AB0, the
+    # body of the noise routine 0x4930 (Perlin's improved noise, four points a call), whole: the lifted block value for
+    # value (nz_0be5cb89a80c_gen.h, generated from the lift by tests/gen_nz.py), the integer index chain in general
+    # registers, the float tests only where the bounds are not proved ----
+    J("NZ/4AB0", "edge_gowa/nz_0be5cb89a80c.h", "nz_4ab0", "00004AB0", mod=NZ, kind="entrada"),
+    # and 0x4930 (the floors, the saves) with 0x4AB0 in one, the call back to its caller without the drain step of the
+    # transfer between them (it declines where that step would do more: an interrupt pending, a direct transfer); after
+    # g6_noise.c's zero-argument shortcut at the same entry
+    J("NZ/4930", "edge_gowa/nz_0be5cb89a80c.h", "nz_4930", "00004930", mod=NZ, kind="entrada"),
 ]
 
 
