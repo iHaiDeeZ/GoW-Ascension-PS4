@@ -5588,6 +5588,45 @@ __attribute__((target("avx2"))) static u64 ld_th2_hash_avx2(const u8* src, u32 s
     return ld_th2_finish(lane, src, i, span);
 }
 #undef LD_TH2_V_STEP
+/* The same in SSE2 (PS4 v00.22): lane k in register k / 2, half k % 2, as the scalar's lane k */
+#define LD_TH2_S_STEP(acc, w)                                                                                \
+    do {                                                                                                     \
+        const __m128i x_ = _mm_xor_si128((acc), (w));                                                        \
+        const __m128i m_ = _mm_add_epi64(_mm_mul_epu32(x_, km),                                              \
+                                         _mm_slli_epi64(_mm_mul_epu32(_mm_srli_epi64(x_, 32), km), 32));     \
+        (acc) = _mm_xor_si128(m_, _mm_srli_epi64(m_, 32));                                                   \
+    } while (0)
+static u64 ld_th2_hash_sse2(const u8* src, u32 span)
+{
+    const __m128i km = _mm_set1_epi64x((long long)LD_TH2_M);
+    __m128i a0 = _mm_loadu_si128((const __m128i*)(ld_th2_seed + 0)), a1 = _mm_loadu_si128((const __m128i*)(ld_th2_seed + 2));
+    __m128i a2 = _mm_loadu_si128((const __m128i*)(ld_th2_seed + 4)), a3 = _mm_loadu_si128((const __m128i*)(ld_th2_seed + 6));
+    __m128i a4 = _mm_loadu_si128((const __m128i*)(ld_th2_seed + 8)), a5 = _mm_loadu_si128((const __m128i*)(ld_th2_seed + 10));
+    __m128i a6 = _mm_loadu_si128((const __m128i*)(ld_th2_seed + 12)), a7 = _mm_loadu_si128((const __m128i*)(ld_th2_seed + 14));
+    u32 i = 0;
+    for (; i + 128 <= span; i += 128) {
+        const u8* p = src + i;
+        LD_TH2_S_STEP(a0, _mm_loadu_si128((const __m128i*)(p + 0)));
+        LD_TH2_S_STEP(a1, _mm_loadu_si128((const __m128i*)(p + 16)));
+        LD_TH2_S_STEP(a2, _mm_loadu_si128((const __m128i*)(p + 32)));
+        LD_TH2_S_STEP(a3, _mm_loadu_si128((const __m128i*)(p + 48)));
+        LD_TH2_S_STEP(a4, _mm_loadu_si128((const __m128i*)(p + 64)));
+        LD_TH2_S_STEP(a5, _mm_loadu_si128((const __m128i*)(p + 80)));
+        LD_TH2_S_STEP(a6, _mm_loadu_si128((const __m128i*)(p + 96)));
+        LD_TH2_S_STEP(a7, _mm_loadu_si128((const __m128i*)(p + 112)));
+    }
+    for (; i + 32 <= span; i += 32) {   /* lanes 0-3 */
+        LD_TH2_S_STEP(a0, _mm_loadu_si128((const __m128i*)(src + i)));
+        LD_TH2_S_STEP(a1, _mm_loadu_si128((const __m128i*)(src + i + 16)));
+    }
+    u64 lane[16];
+    _mm_storeu_si128((__m128i*)(lane + 0), a0); _mm_storeu_si128((__m128i*)(lane + 2), a1);
+    _mm_storeu_si128((__m128i*)(lane + 4), a2); _mm_storeu_si128((__m128i*)(lane + 6), a3);
+    _mm_storeu_si128((__m128i*)(lane + 8), a4); _mm_storeu_si128((__m128i*)(lane + 10), a5);
+    _mm_storeu_si128((__m128i*)(lane + 12), a6); _mm_storeu_si128((__m128i*)(lane + 14), a7);
+    return ld_th2_finish(lane, src, i, span);
+}
+#undef LD_TH2_S_STEP
 #endif
 static int s_ld_th2 = -1;   /* 0 off, 1 scalar, 2 AVX2 */
 static int ld_tex_hash2(void)
@@ -5599,9 +5638,16 @@ static int ld_tex_hash2(void)
 #else
         const int avx2 = 0;
 #endif
-        const int on = e && *e ? *e != '0' : avx2;
-        s_ld_th2 = on ? (avx2 ? 2 : 1) : 0;
-        fprintf(stderr, "[tex] LD_TEX_HASH2 %d (texture checks: %s)%c", on, !on ? "the 4-lane FNV" : avx2 ? "16 lanes, AVX2" : "16 lanes, scalar", 10);
+        /* PS4 v00.22: on without AVX2 too, in SSE2 (the Jaguar: no 64-bit multiply chains, ~6x the old FNV's rate) */
+#if defined(__x86_64__) || defined(_M_X64)
+        const int on = e && *e ? *e != '0' : 1;
+        s_ld_th2 = on ? (avx2 ? 2 : 3) : 0;
+#else
+        const int on = e && *e ? *e != '0' : 0;
+        s_ld_th2 = on ? 1 : 0;
+#endif
+        fprintf(stderr, "[tex] LD_TEX_HASH2 %d (texture checks: %s)%c", on,
+                !on ? "the 4-lane FNV" : s_ld_th2 == 2 ? "16 lanes, AVX2" : s_ld_th2 == 3 ? "16 lanes, SSE2" : "16 lanes, scalar", 10);
     }
     return s_ld_th2;
 }
@@ -5609,6 +5655,7 @@ static u64 ld_th2_hash(const u8* src, u32 span)
 {
 #if defined(__x86_64__) || defined(_M_X64)
     if (s_ld_th2 == 2) return ld_th2_hash_avx2(src, span);
+    if (s_ld_th2 == 3) return ld_th2_hash_sse2(src, span);
 #endif
     return ld_th2_hash_scalar(src, span);
 }
