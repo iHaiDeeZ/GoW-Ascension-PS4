@@ -153,6 +153,7 @@ static void ld_eg_setup(void)
         fprintf(stderr, "[egpu] EDGE's lighting on the GPU: off (%s); the SPU lights as before%c", why, 10);
         return;
     }
+    s_eg.list = lrs_wrap_list(s_eg.list);   /* LD_SPLIT (rsx_ld_split.h): recorded through the ring as g.list is */
     s_eg.lit_va = s_eg.lit->lpVtbl->GetGPUVirtualAddress(s_eg.lit);
     s_eg.up_va = s_eg.up->lpVtbl->GetGPUVirtualAddress(s_eg.up);
     ld_eg_cursors();
@@ -406,7 +407,7 @@ static ID3D12CommandList* ld_eg_take(u64 next_fence)
     /* v00.36: a batch with a record that has the tangent in id 27 goes through the second shader (all of it) */
     ID3D12PipelineState* const pso = s_eg.batch_bin && s_eg.pso_bin ? s_eg.pso_bin : s_eg.pso;
     s_eg.batch_bin = 0;
-    if (FAILED(a->lpVtbl->Reset(a)) || FAILED(L->lpVtbl->Reset(L, a, pso))) {
+    if (FAILED(ld_alloc_reset(a) /* LD_SPLIT: in order */) || FAILED(L->lpVtbl->Reset(L, a, pso))) {
         s_eg.dropped += (s_eg.seg_at - s_eg.seg_sent) / 32u;
         s_eg.seg_sent = s_eg.seg_at;
         return NULL;
