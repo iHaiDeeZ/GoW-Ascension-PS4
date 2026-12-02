@@ -14,6 +14,7 @@
  * GOWA_EDGE_NATIVO=1 liga. Gancho (scripts_edge/edge_nativo.py): antes do vk do laço, saltando para depois dele. */
 #ifndef GOWA_FN_0000F538_H
 #define GOWA_FN_0000F538_H
+#include "../gowa_avx2_emu.h"   /* PS4 v00.22: GOWA_AVX2/GOWA_FMA, the AVX2/FMA intrinsics on the Jaguar */
 #include <stdlib.h>
 #include <string.h>
 #include <immintrin.h>
@@ -74,7 +75,7 @@ static inline int f538_quatro(uint8_t* ls, uint32_t in, uint32_t out, __m512 A, 
     _mm512_storeu_si512(ls + out, f538_bswap(_mm512_castps_si512(f538_z(m))));
     return 1;
 }
-#elif defined(SPU_SX_RZ) && defined(__AVX2__) && defined(__FMA__)
+#elif defined(SPU_SX_RZ) && defined(GOWA_AVX2) && defined(GOWA_FMA)
 #define F538_VETOR 2
 static inline __m256 f538_z8(__m256 x)
 {

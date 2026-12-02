@@ -17,7 +17,7 @@ INCS=()
 [ -n "${INC:-}" ] && INCS+=(-I"$INC")
 python3 "$HERE/gen_hooked.py" "$ASC" "$OUT/mod218_hooked.c" ${INC:-} | tail -1
 CC="${CC:-clang-22}"
-FLAGS=(-std=gnu17 -march=x86-64-v3 -msse4.1 -ffp-contract=off -frounding-math -w
+FLAGS=(-std=gnu17 ${ARCH:--march=x86-64-v3} -msse4.1 -ffp-contract=off -frounding-math -w
        -DSPU_ASSUME_SPU_FP -DSPU_HELPERS2 -DSPU_LIFTED_TU -DSPU_LS_NO_HOOKS -DSPU_USE_DISPATCH_MT
        "${INCS[@]}" -I"$ASC/host/spu" -I"$KIT/runtime/spu" -I"$KIT/include" -I"$KIT/runtime/platform"
        -I"$KIT/runtime/ppu" -I"$KIT/runtime/memory" -I"$KIT/runtime/syscalls"

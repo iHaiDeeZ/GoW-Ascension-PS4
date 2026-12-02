@@ -13,6 +13,7 @@
  * dele (scripts_edge/edge_nativo.py). */
 #ifndef GOWA_FN_0000A880_H
 #define GOWA_FN_0000A880_H
+#include "../gowa_avx2_emu.h"   /* PS4 v00.22: GOWA_AVX2/GOWA_FMA, the AVX2/FMA intrinsics on the Jaguar */
 #include <stdlib.h>
 #include <string.h>
 #include <immintrin.h>
@@ -145,7 +146,7 @@ static inline __mmask16 a880_quatro(const uint8_t* pa, const uint8_t* pb, uint8_
     if (!ruim) _mm512_storeu_si512(o, a880_bswap(_mm512_castps_si512(r)));
     return ruim;
 }
-#elif defined(SPU_SX_RZ) && defined(__AVX2__) && defined(__FMA__)
+#elif defined(SPU_SX_RZ) && defined(GOWA_AVX2) && defined(GOWA_FMA)
 #define A880_VETOR 2
 /* build portátil (o MXCSR da thread da SPU arredonda para zero): os 8 vetores da volta em SoA, uma faixa por vetor
  * (ordem v0 v2 v4 v6 | v1 v3 v5 v7, a da transposição); as mesmas contas, na mesma ordem, de cada faixa do AoS */

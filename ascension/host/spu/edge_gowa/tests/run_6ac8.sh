@@ -31,6 +31,6 @@ fi
 python3 "$HERE/gen_ref.py" "$ASC/src/spu/jobmod_7868e9b847d1_e6D98/spu_recomp.c" "$OUT/ref_6ac8_6be0.inc" \
     jobmod_7868e9b847d1_e6D98_spu_func_00006AC8 loc_00006BE0:multi
 python3 "$HERE/gen_ref_6ac8.py" "$ASC" "$OUT/ref_6ac8_fn.inc"
-"$CC" -std=gnu17 -O2 -march=x86-64-v3 -msse4.1 -ffp-contract=off -frounding-math -w "${DEFS[@]}" "${INCS[@]}" \
+"$CC" -std=gnu17 -O2 ${ARCH:--march=x86-64-v3} -msse4.1 -ffp-contract=off -frounding-math -w "${DEFS[@]}" "${INCS[@]}" \
     "$HERE/test_6ac8.c" -o "$OUT/test_6ac8" -lm
 "$OUT/test_6ac8" "${1:-20000}"

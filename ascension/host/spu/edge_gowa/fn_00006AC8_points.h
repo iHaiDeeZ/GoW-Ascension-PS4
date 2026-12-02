@@ -67,9 +67,10 @@
  * above PTL_LMAX. Needs AVX2 + FMA (the PS5); elsewhere always 0. */
 #ifndef GOWA_FN_00006AC8_POINTS_H
 #define GOWA_FN_00006AC8_POINTS_H
+#include "../gowa_avx2_emu.h"   /* PS4 v00.22: GOWA_AVX2/GOWA_FMA, the AVX2/FMA intrinsics on the Jaguar */
 #include "fn_000073E0_lights.h"
 
-#if defined(__AVX2__) && defined(__FMA__) && defined(SPU_XFLOAT_APPROX) && defined(SPU_ASSUME_SPU_FP) && SPU_H2
+#if defined(GOWA_AVX2) && defined(GOWA_FMA) && defined(SPU_XFLOAT_APPROX) && defined(SPU_ASSUME_SPU_FP) && SPU_H2
 
 #define PTL_LMAX 64u                     /* lights a call (the game: 1-3) */
 #define PTL_NMAX (SPU_LS_SIZE / 128u)    /* passes a call (the game: 1-65) */

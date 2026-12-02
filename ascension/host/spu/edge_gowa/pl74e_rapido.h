@@ -14,9 +14,10 @@
  * "edge disable pl74EF90/R") brings theirs back alone. */
 #ifndef GOWA_PL74E_RAPIDO_H
 #define GOWA_PL74E_RAPIDO_H
+#include "../gowa_avx2_emu.h"   /* PS4 v00.22: GOWA_AVX2/GOWA_FMA, the AVX2/FMA intrinsics on the Jaguar */
 #include "edge_otavix/pl_0074EF90.h"   /* pl752_* (pl_00752710.h), pl74e_igual */
 
-#if PL752_VETOR && defined(__AVX2__)
+#if PL752_VETOR && defined(GOWA_AVX2)
 static inline int pl74e_r_toca(uint32_t tb, uint32_t a, uint32_t len)
 {
     a &= SPU_LS_MASK;
@@ -154,7 +155,7 @@ static int pl74e_r_escreve(spu_context* ctx, uint32_t ent, uint32_t pb, uint32_t
  * original's epilogue */
 static __attribute__((noinline)) int pl74e_r_nativo(spu_context* ctx)
 {
-#if PL752_VETOR && defined(__AVX2__)
+#if PL752_VETOR && defined(GOWA_AVX2)
     u128* g = ctx->gpr;
     const uint32_t off = g[35]._u32[0];
     if (!off || (off & 31u) || (0u - off) > 0x10000u) return 0;

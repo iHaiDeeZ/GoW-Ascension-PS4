@@ -16,6 +16,7 @@
  * depois dele. */
 #ifndef GOWA_FN_0000D250_H
 #define GOWA_FN_0000D250_H
+#include "../gowa_avx2_emu.h"   /* PS4 v00.22: GOWA_AVX2/GOWA_FMA, the AVX2/FMA intrinsics on the Jaguar */
 #include <stdlib.h>
 #include <string.h>
 #include <immintrin.h>
@@ -147,7 +148,7 @@ static inline unsigned d250_grupo(const uint8_t* in, uint8_t* out, const d250_k*
     (void)k;
     return maus;
 }
-#elif defined(SPU_SX_RZ) && defined(__AVX2__) && defined(__FMA__)
+#elif defined(SPU_SX_RZ) && defined(GOWA_AVX2) && defined(GOWA_FMA)
 #define D250_VETOR 2
 /* build portátil: o MXCSR da thread da SPU arredonda para zero (SPU_SX_RZ); 2 vértices por registro */
 static inline __m256 d250_z8(__m256 x)

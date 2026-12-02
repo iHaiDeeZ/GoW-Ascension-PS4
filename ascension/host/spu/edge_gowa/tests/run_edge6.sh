@@ -8,7 +8,7 @@ KIT="$(cd "$ASC/../ps3kit" && pwd)"
 OUT="${TMPDIR:-/tmp}/gowa-edge-test"
 mkdir -p "$OUT"
 CC="${CC:-clang-22}"
-FLAGS=(-std=gnu17 -O1 -g -march=x86-64-v3 -msse4.1 -w -D_GNU_SOURCE -DSPU_LIFTED_TU
+FLAGS=(-std=gnu17 -O1 -g ${ARCH:--march=x86-64-v3} -msse4.1 -w -D_GNU_SOURCE -DSPU_LIFTED_TU
        -I"$KIT/runtime/spu" -I"$KIT/include" -I"$KIT/runtime/platform" -I"$KIT/runtime/ppu"
        -I"$KIT/runtime/memory" -I"$KIT/runtime/syscalls" -I"$ASC/host/spu"
        -include "$KIT/runtime/platform/ps3_declspec.h")

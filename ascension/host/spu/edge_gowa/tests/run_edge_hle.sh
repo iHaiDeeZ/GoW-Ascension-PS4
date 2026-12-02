@@ -19,7 +19,7 @@ if [ "${EXACT:-0}" = 1 ]; then OUT="$OUT-exact"; FL=(-DSPU_XFLOAT_RESULT_CHECK -
 IMG="${IMG:-$HOME/gowa-build/work/jobmods/jobmod_7868e9b847d1_e6D98.bin}"
 mkdir -p "$OUT"
 CC="${CC:-clang-22}"
-BASE=(-std=gnu17 -march=x86-64-v3 -msse4.1 -mfma -ffp-contract=off -frounding-math -w -fno-strict-aliasing -g
+BASE=(-std=gnu17 ${ARCH:--march=x86-64-v3} -msse4.1 -ffp-contract=off -frounding-math -w -fno-strict-aliasing -g
       -D_GNU_SOURCE -DPS3RECOMP_NO_SDL
       -I"$KIT/runtime/spu" -I"$ASC/host/spu" -I"$KIT/include" -I"$KIT/runtime/ppu" -I"$KIT/runtime/memory"
       -I"$KIT/runtime/syscalls" -I"$KIT/runtime/platform" -I"$KIT/libs/video" -I"$ASC"

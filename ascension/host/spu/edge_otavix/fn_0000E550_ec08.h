@@ -14,6 +14,7 @@
  * Liga com GOWA_EDGE_NATIVO=1. */
 #ifndef GOWA_FN_E550_EC08_H
 #define GOWA_FN_E550_EC08_H
+#include "../gowa_avx2_emu.h"   /* PS4 v00.22: GOWA_AVX2/GOWA_FMA, the AVX2/FMA intrinsics on the Jaguar */
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -170,7 +171,7 @@ static inline int ec08_dois(spu_context* ctx, uint32_t s, uint32_t m_out, uint32
     _mm512_storeu_si512(ls + p_out, ec08_bswap(_mm512_castps_si512(t)));
     return 1;
 }
-#elif defined(SPU_SX_RZ) && defined(__AVX2__) && defined(__FMA__)
+#elif defined(SPU_SX_RZ) && defined(GOWA_AVX2) && defined(GOWA_FMA)
 #define EC08_VETOR 2
 /* build portátil: o MXCSR das threads de SPU já arredonda para zero (SPU_SX_RZ), então mul/fmadd comuns são as
  * contas RZ; um par (2 vértices) em 8 faixas, com o mesmo tratamento de expoente 0 e de |r| >= 0x7F7FFFFF */

@@ -7,6 +7,7 @@
  * GOWA_EDGE_VPERM=0 in the environment: the gathers, for an A/B. tests/test_edge_lut.c checks both forms agree. */
 #ifndef GOWA_EDGE_LUT_H
 #define GOWA_EDGE_LUT_H
+#include "../gowa_avx2_emu.h"   /* PS4 v00.22: GOWA_AVX2/GOWA_FMA, the AVX2/FMA intrinsics on the Jaguar */
 #include <immintrin.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -40,6 +41,9 @@ static inline __attribute__((always_inline)) __m256i edge_lut_pick(__m256i a, __
 /* t[idx] for idx in 0..31 */
 static inline __attribute__((always_inline)) __m256i edge_lut32(const uint32_t* t, __m256i idx)
 {
+#if defined(GOWA_AVX2_EMU)   /* the Jaguar: eight loads (gowa_avx2_emu.h) beat eight emulated vpermd rows */
+    return _mm256_i32gather_epi32((const int*)t, idx, 4);
+#endif
     if (!edge_vperm_on())
         return _mm256_i32gather_epi32((const int*)t, idx, 4);
     const __m256i b3 = _mm256_slli_epi32(idx, 28), b4 = _mm256_slli_epi32(idx, 27);
@@ -50,6 +54,9 @@ static inline __attribute__((always_inline)) __m256i edge_lut32(const uint32_t* 
 /* t[idx] for idx in 0..63 */
 static inline __attribute__((always_inline)) __m256i edge_lut64(const uint32_t* t, __m256i idx)
 {
+#if defined(GOWA_AVX2_EMU)   /* the Jaguar: eight loads (gowa_avx2_emu.h) beat eight emulated vpermd rows */
+    return _mm256_i32gather_epi32((const int*)t, idx, 4);
+#endif
     if (!edge_vperm_on())
         return _mm256_i32gather_epi32((const int*)t, idx, 4);
     const __m256i b3 = _mm256_slli_epi32(idx, 28), b4 = _mm256_slli_epi32(idx, 27), b5 = _mm256_slli_epi32(idx, 26);

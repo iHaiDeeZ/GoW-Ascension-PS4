@@ -18,6 +18,7 @@
  * Conferido pelo oráculo scripts_edge/spu_interp_c.py e pela conferência dos jobs. GOWA_EDGE_NATIVO=1. */
 #ifndef GOWA_FN_0000D640_H
 #define GOWA_FN_0000D640_H
+#include "../gowa_avx2_emu.h"   /* PS4 v00.22: GOWA_AVX2/GOWA_FMA, the AVX2/FMA intrinsics on the Jaguar */
 #include <stdlib.h>
 #include <string.h>
 #include <immintrin.h>
@@ -49,7 +50,7 @@ static inline __m512i d640_bswap32(__m512i v)
     return _mm512_shuffle_epi8(v, _mm512_set4_epi32(0x0C0D0E0F, 0x08090A0B, 0x04050607, 0x00010203));
 }
 static inline __m512i d640_ld(const uint8_t* ls, __m512i off) { return d640_bswap32(_mm512_i32gather_epi32(off, (const int*)ls, 1)); }
-#elif defined(SPU_SX_RZ) && defined(__AVX2__) && defined(__FMA__)
+#elif defined(SPU_SX_RZ) && defined(GOWA_AVX2) && defined(GOWA_FMA)
 #define D640_VETOR 1
 #define D640_L 8
 static inline __m256i d640_ld(const uint8_t* ls, __m256i off)

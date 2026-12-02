@@ -21,6 +21,7 @@
  * scripts_edge/pl_modelo.py; gancho aplicado por scripts_edge/edge_nativo.py. */
 #ifndef GOWA_PL_0074C580_H
 #define GOWA_PL_0074C580_H
+#include "../gowa_avx2_emu.h"   /* PS4 v00.22: GOWA_AVX2/GOWA_FMA, the AVX2/FMA intrinsics on the Jaguar */
 #include <stdlib.h>
 #include <string.h>
 
@@ -65,7 +66,7 @@ static int pl74_recusa(void)
  * a soma arredondada para zero em double e depois para float dá o mesmo que arredondar para zero
  * direto (truncar duas vezes é truncar uma). Entradas: denormal = 0 (DAZ da SPU); |x| >= 2^16
  * vira +-2^16 (cobre o expoente 255, que na SPU é número: todos esses saturam no cflts). */
-#if defined(__AVX512F__) || (defined(SPU_SX_RZ) && defined(__AVX2__))
+#if defined(__AVX512F__) || (defined(SPU_SX_RZ) && defined(GOWA_AVX2))
 #include <immintrin.h>
 #define PL_RAPIDO 1
 /* 8 faixas = 2 vértices x 4 componentes. Palavras da LS (big-endian) para o host. */

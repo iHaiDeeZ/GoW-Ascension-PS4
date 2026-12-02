@@ -43,10 +43,11 @@
  * decline. */
 #ifndef GOWA_NZ_0BE5CB89A80C_H
 #define GOWA_NZ_0BE5CB89A80C_H
+#include "../gowa_avx2_emu.h"   /* PS4 v00.22: GOWA_AVX2/GOWA_FMA, the AVX2/FMA intrinsics on the Jaguar */
 #include <string.h>
 #include <immintrin.h>
 
-#if defined(__AVX2__) && defined(__FMA__) && defined(SPU_ASSUME_SPU_FP) && defined(SPU_XFLOAT_RESULT_CHECK) && \
+#if defined(GOWA_AVX2) && defined(GOWA_FMA) && defined(SPU_ASSUME_SPU_FP) && defined(SPU_XFLOAT_RESULT_CHECK) && \
     !defined(SPU_XFLOAT_APPROX) && SPU_H2 && defined(SPU_LS_NO_HOOKS)
 #define NZ_NATIVE 1
 #define NZ_INL static inline __attribute__((always_inline))

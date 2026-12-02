@@ -28,6 +28,7 @@
  * context fields), bit for bit; tests/run_g6.sh builds and runs them. */
 #ifndef GOWA_G6_1BDD67B54C3B_H
 #define GOWA_G6_1BDD67B54C3B_H
+#include "../gowa_avx2_emu.h"   /* PS4 v00.22: GOWA_AVX2/GOWA_FMA, the AVX2/FMA intrinsics on the Jaguar */
 #include <string.h>
 #include <immintrin.h>
 
@@ -49,7 +50,7 @@ static int g6_9f48_9fb8(spu_context* ctx)
     return 1;
 }
 
-#if defined(__AVX2__) && defined(__FMA__) && defined(SPU_ASSUME_SPU_FP) && defined(SPU_XFLOAT_RESULT_CHECK) && \
+#if defined(GOWA_AVX2) && defined(GOWA_FMA) && defined(SPU_ASSUME_SPU_FP) && defined(SPU_XFLOAT_RESULT_CHECK) && \
     !defined(SPU_XFLOAT_APPROX) && SPU_H2
 #define G6_NATIVE 1
 #define G6_INL static inline __attribute__((always_inline))

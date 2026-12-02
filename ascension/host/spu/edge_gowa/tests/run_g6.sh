@@ -33,7 +33,7 @@ for which, fn in ((0, "gowa_g6_solve_5c40"), (1, "gowa_g6_solve_4138")):
 print("static const struct { int which, reg; uint32_t v[4]; } k_req[] = {\n" + "\n".join(rows) + "\n};")
 PY
 CC="${CC:-clang-22}"
-FLAGS=(-std=gnu17 -O2 -march=x86-64-v3 -msse4.1 -mfma -ffp-contract=off -frounding-math -w
+FLAGS=(-std=gnu17 -O2 ${ARCH:--march=x86-64-v3} -msse4.1 -ffp-contract=off -frounding-math -w
        -DSPU_ASSUME_SPU_FP -DSPU_XFLOAT_RESULT_CHECK -DSPU_HELPERS2 -DSPU_LS_NO_HOOKS -DSPU_USE_DISPATCH_MT
        -I"$OUT" -I"$KIT/runtime/spu" -I"$KIT/include" -I"$KIT/runtime/platform" -I"$KIT/runtime/ppu"
        -I"$KIT/runtime/memory" -I"$KIT/runtime/syscalls" -I"$ASC/host/spu"

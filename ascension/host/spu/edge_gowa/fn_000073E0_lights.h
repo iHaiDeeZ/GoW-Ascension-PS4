@@ -26,11 +26,12 @@
  * selector byte (bit 7). Needs AVX2 + FMA (the PS5); elsewhere always 0. */
 #ifndef GOWA_FN_000073E0_LIGHTS_H
 #define GOWA_FN_000073E0_LIGHTS_H
+#include "../gowa_avx2_emu.h"   /* PS4 v00.22: GOWA_AVX2/GOWA_FMA, the AVX2/FMA intrinsics on the Jaguar */
 #include <string.h>
 #include <immintrin.h>
 #include "edge_lut.h"   /* v00.30: table lookups without gathers */
 
-#if defined(__AVX2__) && defined(__FMA__) && defined(SPU_XFLOAT_APPROX) && defined(SPU_ASSUME_SPU_FP) && SPU_H2
+#if defined(GOWA_AVX2) && defined(GOWA_FMA) && defined(SPU_XFLOAT_APPROX) && defined(SPU_ASSUME_SPU_FP) && SPU_H2
 
 /* ---- one SPU register pair per ymm ---- */
 static inline __m128i g7_ld(const u128* r) { __m128i v; memcpy(&v, r, 16); return v; }

@@ -48,9 +48,10 @@
  * 0..n-2, r103/r114, the table checks, the interrupt) was the model; the code is written from our lift. */
 #ifndef GOWA_FN_000073E0_OUTER_H
 #define GOWA_FN_000073E0_OUTER_H
+#include "../gowa_avx2_emu.h"   /* PS4 v00.22: GOWA_AVX2/GOWA_FMA, the AVX2/FMA intrinsics on the Jaguar */
 #include "fn_000073E0_lights.h"
 
-#if defined(__AVX2__) && defined(__FMA__) && defined(SPU_XFLOAT_APPROX) && defined(SPU_ASSUME_SPU_FP) && SPU_H2
+#if defined(GOWA_AVX2) && defined(GOWA_FMA) && defined(SPU_XFLOAT_APPROX) && defined(SPU_ASSUME_SPU_FP) && SPU_H2
 
 #define G7O_LMAX 50                          /* lights: the game keeps the records 4800 bytes (50 lights) apart */
 #define G7O_LSQ (SPU_LS_MASK & ~0xFu)

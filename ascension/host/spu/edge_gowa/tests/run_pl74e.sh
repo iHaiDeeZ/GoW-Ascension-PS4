@@ -9,7 +9,7 @@ KIT="$(cd "$ASC/../ps3kit" && pwd)"
 OUT="${TMPDIR:-/tmp}/gowa-pl74e-test"
 mkdir -p "$OUT"
 CC="${CC:-clang-22}"
-"$CC" -O2 -std=gnu17 -march=x86-64-v3 -msse4.1 -mfma -ffp-contract=off -frounding-math -w \
+"$CC" -O2 -std=gnu17 ${ARCH:--march=x86-64-v3} -msse4.1 -ffp-contract=off -frounding-math -w \
     -DSPU_ASSUME_SPU_FP -DSPU_HELPERS2 -DSPU_LIFTED_TU -DSPU_LS_NO_HOOKS -DSPU_USE_DISPATCH_MT -DSPU_XFLOAT_RESULT_CHECK \
     -I"$ASC/host/spu" -I"$KIT/runtime/spu" -I"$KIT/include" -I"$KIT/runtime/platform" -I"$KIT/runtime/ppu" \
     -I"$KIT/runtime/memory" -I"$KIT/runtime/syscalls" -include "$KIT/runtime/platform/ps3_declspec.h" \

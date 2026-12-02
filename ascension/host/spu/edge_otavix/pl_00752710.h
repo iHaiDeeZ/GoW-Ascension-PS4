@@ -17,6 +17,7 @@
  * jobs. GOWA_EDGE_NATIVO=1 liga. */
 #ifndef GOWA_PL_00752710_H
 #define GOWA_PL_00752710_H
+#include "../gowa_avx2_emu.h"   /* PS4 v00.22: GOWA_AVX2/GOWA_FMA, the AVX2/FMA intrinsics on the Jaguar */
 #include <stdlib.h>
 #include <string.h>
 #include <immintrin.h>
@@ -81,7 +82,7 @@ static inline void pl752_contas(const uint32_t* f10, uint32_t* ab_out, uint32_t*
     _mm512_storeu_si512(ab_out, _mm512_castps_si512(ab));
     _mm512_storeu_si512(c_out, _mm512_castps_si512(c));
 }
-#elif defined(SPU_SX_RZ) && defined(__AVX2__) && defined(__FMA__)
+#elif defined(SPU_SX_RZ) && defined(GOWA_AVX2) && defined(GOWA_FMA)
 #define PL752_VETOR 1
 #define PL752_PARES 2
 /* MXCSR da thread da SPU em para-zero (SPU_SX_RZ): as operações comuns arredondam para zero. 02/11: a entrada montada

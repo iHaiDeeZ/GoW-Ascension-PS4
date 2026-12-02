@@ -10,7 +10,7 @@ OUT="${TMPDIR:-/tmp}/gowa-edge-test"
 mkdir -p "$OUT"
 python3 "$HERE/gen_ref.py" "$ASC/src/spu/jobmod_7868e9b847d1_e6D98/spu_recomp.c" "$OUT/ref_73e0.inc"
 CC="${CC:-clang-22}"
-"$CC" -std=gnu17 -O2 -march=x86-64-v3 -msse4.1 -ffp-contract=off -frounding-math -w \
+"$CC" -std=gnu17 -O2 ${ARCH:--march=x86-64-v3} -msse4.1 -ffp-contract=off -frounding-math -w \
     -DSPU_ASSUME_SPU_FP -DSPU_XFLOAT_APPROX -DSPU_HELPERS2 -DSPU_LS_NO_HOOKS -DSPU_USE_DISPATCH_MT \
     -I"$OUT" -I"$KIT/runtime/spu" -I"$KIT/include" -I"$KIT/runtime/platform" -I"$KIT/runtime/ppu" \
     -I"$KIT/runtime/memory" -I"$KIT/runtime/syscalls" -I"$ASC/host/spu" \

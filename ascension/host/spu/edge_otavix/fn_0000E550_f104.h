@@ -11,6 +11,7 @@
  * antes do vk do laço, saltando para loc_0000F3FC. */
 #ifndef GOWA_FN_0000E550_F104_H
 #define GOWA_FN_0000E550_F104_H
+#include "../gowa_avx2_emu.h"   /* PS4 v00.22: GOWA_AVX2/GOWA_FMA, the AVX2/FMA intrinsics on the Jaguar */
 #include <stdlib.h>
 #include <string.h>
 #include <immintrin.h>
@@ -36,7 +37,7 @@ static inline u128 f104_exato(u128 v, u128 r0, u128 r1, u128 r2, u128 k81, u128 
     return spu_fma(spu_shufb(v, k81, k82), r2, spu_fma(spu_shufb(v, k81, k36), r1, spu_fm(v, r0)));
 }
 
-#if defined(SPU_SX_RZ) && defined(SPU_SX_DAZ) && defined(__AVX2__) && defined(__FMA__)
+#if defined(SPU_SX_RZ) && defined(SPU_SX_DAZ) && defined(GOWA_AVX2) && defined(GOWA_FMA)
 #define F104_VETOR 1
 static inline __m256i f104_bswap8(__m256i v)
 {

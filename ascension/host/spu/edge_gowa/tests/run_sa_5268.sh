@@ -12,7 +12,7 @@ OUT="${TMPDIR:-/tmp}/gowa-sa-test"
 mkdir -p "$OUT"
 python3 "$HERE/gen_ref_sa.py" "$ASC/src/spu/jobmod_31107645db58_e16A80/spu_recomp.c" "$OUT/ref_sa_5268.inc"
 CC="${CC:-clang-22}"
-FLAGS=(-std=gnu17 -O2 -march=znver2 -msse4.1 -mfma -ffp-contract=off -frounding-math -w
+FLAGS=(-std=gnu17 -O2 ${ARCH:--march=znver2} -msse4.1 -ffp-contract=off -frounding-math -w
        -DSPU_ASSUME_SPU_FP -DSPU_XFLOAT_RESULT_CHECK -DSPU_HELPERS2 -DSPU_LS_NO_HOOKS -DSPU_USE_DISPATCH_MT
        -I"$OUT" -I"$KIT/runtime/spu" -I"$KIT/include" -I"$KIT/runtime/platform" -I"$KIT/runtime/ppu"
        -I"$KIT/runtime/memory" -I"$KIT/runtime/syscalls" -I"$ASC/host/spu"

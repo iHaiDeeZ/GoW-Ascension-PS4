@@ -17,7 +17,7 @@ python3 "$HERE/gen_ref_nz.py" "$SRC" "$OUT/ref_nz.inc"
 python3 "$HERE/gen_nz.py" "$SRC" "$OUT/nz_0be5cb89a80c_gen.h"
 cmp "$OUT/nz_0be5cb89a80c_gen.h" "$HERE/../nz_0be5cb89a80c_gen.h" || { echo "run_nz: nz_0be5cb89a80c_gen.h is not what gen_nz.py makes from the lift"; exit 1; }
 CC="${CC:-clang-22}"
-FLAGS=(-std=gnu17 -O2 -march=x86-64-v3 -msse4.1 -mfma -ffp-contract=off -frounding-math -w
+FLAGS=(-std=gnu17 -O2 ${ARCH:--march=x86-64-v3} -msse4.1 -ffp-contract=off -frounding-math -w
        -DSPU_ASSUME_SPU_FP -DSPU_XFLOAT_RESULT_CHECK -DSPU_HELPERS2 -DSPU_LS_NO_HOOKS -DSPU_USE_DISPATCH_MT
        -I"$OUT" -I"$KIT/runtime/spu" -I"$KIT/include" -I"$KIT/runtime/platform" -I"$KIT/runtime/ppu"
        -I"$KIT/runtime/memory" -I"$KIT/runtime/syscalls" -I"$ASC/host/spu"

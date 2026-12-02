@@ -28,10 +28,11 @@
  * of the lift), every register and the whole local store. Needs AVX2 + FMA (the PS5); elsewhere 0 (the lifted loop). */
 #ifndef GOWA_SA_00005268_H
 #define GOWA_SA_00005268_H
+#include "../gowa_avx2_emu.h"   /* PS4 v00.22: GOWA_AVX2/GOWA_FMA, the AVX2/FMA intrinsics on the Jaguar */
 #include <string.h>
 #include <stdint.h>
 
-#if defined(__AVX2__) && defined(__FMA__) && defined(SPU_ASSUME_SPU_FP) && defined(SPU_XFLOAT_RESULT_CHECK) && \
+#if defined(GOWA_AVX2) && defined(GOWA_FMA) && defined(SPU_ASSUME_SPU_FP) && defined(SPU_XFLOAT_RESULT_CHECK) && \
     !defined(SPU_XFLOAT_APPROX) && SPU_H2
 #include <immintrin.h>
 #define SA_INL static inline __attribute__((always_inline))
