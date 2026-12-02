@@ -294,8 +294,12 @@ VMX_INL void vmx_vnmsubfp_ref(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t vscr) { VMX_A
  * million vectors of random and special values -- zeros, denormals, infinities,
  * NaNs -- with NJ on and off). The loop's byte-at-a-time loads and stores were
  * most of its cost: ~4% of God of War: Ascension's main thread. PPU_VMX_SCALAR:
- * the loop everywhere. */
-#if defined(__FMA__) && defined(__SSE4_1__) && !defined(PPU_VMX_SCALAR)
+ * the loop everywhere.
+ * Without FMA (the PS4's Jaguar, PS4 v00.22) the lanes are fused all the same:
+ * vmx__fma4_odd below, the product exact in double, the sum rounded to odd, then
+ * to float (round-to-odd at 53 >= 2 * 24 + 2 bits makes the second rounding the
+ * correct one); checked against the FMA instruction by ppu_vmx_fma_test.c. */
+#if defined(__SSE4_1__) && !defined(PPU_VMX_SCALAR)
 #include <immintrin.h>
 VMX_INL __m128i vmx__bswap4(__m128i v)
 { return _mm_shuffle_epi8(v, _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12)); }
@@ -316,13 +320,48 @@ VMX_INL __m128 vmx__load4(const void* p, uint32_t vscr)
 { return _mm_castsi128_ps(vmx__flush4(vmx__bswap4(_mm_loadu_si128((const __m128i*)p)), vscr)); }
 VMX_INL void vmx__store4(void* p, __m128 r, uint32_t vscr)
 { _mm_storeu_si128((__m128i*)p, vmx__bswap4(vmx__flush4(vmx__fix4(_mm_castps_si128(r)), vscr))); }
+#if defined(__FMA__)
+VMX_INL __m128 vmx__madd4(__m128 a, __m128 c, __m128 b) { return _mm_fmadd_ps(a, c, b); }
+VMX_INL __m128 vmx__msub4(__m128 a, __m128 c, __m128 b) { return _mm_fmsub_ps(a, c, b); }
+#else
+/* a * c + b, fused, in the MXCSR's round-to-nearest (the PPU threads' mode), two lanes a half: p = a * c is exact
+ * in double; s = p + b rounded to nearest and e its exact error (Knuth's two-sum); where e != 0 and s is even, s
+ * moves one unit towards the exact sum (to the odd neighbour: round to odd); the conversion to float rounds once
+ * more, correctly. Inf/NaN sums (s not finite) are left as the double sum gives them: the same Inf, any NaN
+ * (vmx__fix4 makes every NaN the default one). */
+VMX_INL __m128d vmx__fma2_odd(__m128d a, __m128d c, __m128d b)
+{
+    const __m128d p = _mm_mul_pd(a, c), s = _mm_add_pd(p, b);
+    const __m128d bb = _mm_sub_pd(s, p);
+    const __m128d e = _mm_add_pd(_mm_sub_pd(p, _mm_sub_pd(s, bb)), _mm_sub_pd(b, bb));
+    const __m128i si = _mm_castpd_si128(s);
+    const __m128i inexact = _mm_castpd_si128(_mm_cmpneq_pd(e, _mm_setzero_pd()));
+    const __m128i even = _mm_cmpeq_epi64(_mm_and_si128(si, _mm_set1_epi64x(1)), _mm_setzero_si128());
+    const __m128i finite = _mm_castpd_si128(_mm_cmplt_pd(_mm_andnot_pd(_mm_set1_pd(-0.0), s), _mm_set1_pd(__builtin_inf())));
+    /* +1 where e has the sign of s (away from zero), -1 where not */
+    const __m128i away = _mm_srli_epi64(_mm_xor_si128(_mm_castpd_si128(e), si), 63);
+    const __m128i step = _mm_sub_epi64(_mm_set1_epi64x(1), _mm_slli_epi64(away, 1));
+    const __m128i m = _mm_and_si128(_mm_and_si128(inexact, even), finite);
+    return _mm_castsi128_pd(_mm_add_epi64(si, _mm_and_si128(step, m)));
+}
+VMX_INL __m128 vmx__fma4(__m128 a, __m128 c, __m128 b)
+{
+    const __m128d lo = vmx__fma2_odd(_mm_cvtps_pd(a), _mm_cvtps_pd(c), _mm_cvtps_pd(b));
+    const __m128d hi = vmx__fma2_odd(_mm_cvtps_pd(_mm_movehl_ps(a, a)), _mm_cvtps_pd(_mm_movehl_ps(c, c)),
+                                     _mm_cvtps_pd(_mm_movehl_ps(b, b)));
+    return _mm_movelh_ps(_mm_cvtpd_ps(lo), _mm_cvtpd_ps(hi));
+}
+VMX_INL __m128 vmx__madd4(__m128 a, __m128 c, __m128 b) { return vmx__fma4(a, c, b); }
+VMX_INL __m128 vmx__msub4(__m128 a, __m128 c, __m128 b)
+{ return vmx__fma4(a, c, _mm_xor_ps(b, _mm_castsi128_ps(_mm_set1_epi32((int)0x80000000u)))); }
+#endif
 VMX_INL void vmx_vmaddfp(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t vscr)
 {   /* a * c + b */
-    vmx__store4(d_, _mm_fmadd_ps(vmx__load4(a_, vscr), vmx__load4(c_, vscr), vmx__load4(b_, vscr)), vscr);
+    vmx__store4(d_, vmx__madd4(vmx__load4(a_, vscr), vmx__load4(c_, vscr), vmx__load4(b_, vscr)), vscr);
 }
 VMX_INL void vmx_vnmsubfp(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t vscr)
 {   /* -(a * c - b), as -fmaf(x, z, -y) */
-    vmx__store4(d_, _mm_xor_ps(_mm_fmsub_ps(vmx__load4(a_, vscr), vmx__load4(c_, vscr), vmx__load4(b_, vscr)),
+    vmx__store4(d_, _mm_xor_ps(vmx__msub4(vmx__load4(a_, vscr), vmx__load4(c_, vscr), vmx__load4(b_, vscr)),
                                _mm_castsi128_ps(_mm_set1_epi32((int)0x80000000u))), vscr);
 }
 #else
@@ -398,7 +437,7 @@ VMX_INL uint32_t vmx_vcmpbfp(VMX_D, VMX_A, VMX_B) { VMX_ARGS_PREP; int inb = 1;
  * a NaN as in C. Checked bit for bit against the loops (the _ref forms) on
  * random and special values with NJ on and off. vaddfp alone was ~1.5% of God
  * of War: Ascension's main thread as a byte loop. PPU_VMX_SCALAR: the loops. */
-#if defined(__FMA__) && defined(__SSE4_1__) && !defined(PPU_VMX_SCALAR)
+#if defined(__SSE4_1__) && !defined(PPU_VMX_SCALAR)   /* PS4 v00.22: no FMA needed here (was __FMA__ too) */
 VMX_INL __m128i vmx__ld4(const void* p) { return vmx__bswap4(_mm_loadu_si128((const __m128i*)p)); }
 VMX_INL void vmx__st4(void* p, __m128i v) { _mm_storeu_si128((__m128i*)p, vmx__bswap4(v)); }
 VMX_INL __m128i vmx__isnan4(__m128i v)
