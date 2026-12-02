@@ -168,11 +168,14 @@ set(ASCENSION_PGO_PROFILE "" CACHE FILEPATH "Merged .profdata for ASCENSION_PGO=
 # indirect-call targets and memcpy sizes; less slow-down than the front end's) and the title's own profile runtime
 # (ps5.cmake: ps5/pgo/, the SDK has no compiler-rt profile library), written to /data/GOWA/pgo by the lab's
 # "pgo dump" and every GOWA_PGO_AUTO seconds. USE is -fprofile-use (it reads either kind of profile).
-if(GOWA_PS5 AND ASCENSION_PGO STREQUAL "GEN")
+# The PS4 eboot (GOWA_PS4, PS4 v00.22) the same way: the same runtime (GOWA_PGO_RT_DIR, below at the PS4 target) and
+# the same lab command; its counters go to /data/GOWA/pgo on the PS4. GOWA_PS5_PGO_GEN names the instrumented build
+# on either console.
+if((GOWA_PS5 OR GOWA_PS4) AND ASCENSION_PGO STREQUAL "GEN")
     add_compile_options(-fprofile-generate)
     add_compile_definitions(GOWA_PS5_PGO_GEN=1)
-    message(STATUS "PGO: instrumented PS5 build (ps5/pgo runtime)")
-elseif(GOWA_PS5 AND ASCENSION_PGO STREQUAL "CSGEN")
+    message(STATUS "PGO: instrumented console build (ps5/pgo runtime)")
+elseif((GOWA_PS5 OR GOWA_PS4) AND ASCENSION_PGO STREQUAL "CSGEN")
     # Context-sensitive PGO's second training build (optional): optimised with ASCENSION_PGO_PROFILE, then
     # instrumented again after inlining; its .profraw files merge with that profile into the final one.
     if(NOT EXISTS "${ASCENSION_PGO_PROFILE}")
@@ -181,15 +184,15 @@ elseif(GOWA_PS5 AND ASCENSION_PGO STREQUAL "CSGEN")
     add_compile_options("-fprofile-use=${ASCENSION_PGO_PROFILE}" -fcs-profile-generate -Wno-backend-plugin
                         -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date -Wno-profile-instr-missing)
     add_compile_definitions(GOWA_PS5_PGO_GEN=1)
-    message(STATUS "PGO: context-sensitive instrumented PS5 build on ${ASCENSION_PGO_PROFILE}")
-elseif(GOWA_PS5 AND ASCENSION_PGO STREQUAL "USE")
+    message(STATUS "PGO: context-sensitive instrumented console build on ${ASCENSION_PGO_PROFILE}")
+elseif((GOWA_PS5 OR GOWA_PS4) AND ASCENSION_PGO STREQUAL "USE")
     if(NOT EXISTS "${ASCENSION_PGO_PROFILE}")
         message(FATAL_ERROR "ASCENSION_PGO=USE needs ASCENSION_PGO_PROFILE (a merged .profdata)")
     endif()
     # -Wno-backend-plugin: IR PGO's word for a function whose shape changed since the profile
     add_compile_options("-fprofile-use=${ASCENSION_PGO_PROFILE}" -Wno-backend-plugin
                         -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date -Wno-profile-instr-missing)
-    message(STATUS "PGO: optimising the PS5 build with ${ASCENSION_PGO_PROFILE}")
+    message(STATUS "PGO: optimising the console build with ${ASCENSION_PGO_PROFILE}")
 elseif(CMAKE_C_COMPILER_ID MATCHES "Clang" AND ASCENSION_PGO STREQUAL "GEN")
     add_compile_options(-fprofile-instr-generate)
     add_compile_definitions(PS3_PGO_GEN=1)
@@ -705,6 +708,34 @@ if(GOWA_PS4)
     # The live renderer's D3D12: vkd3d on RADV, DXGI on VideoOut (ps4-kit gpu/ps4_d3d12.c)
     if(PS3RECOMP_VKD3D)
         ps4_kit_link_vkd3d(${PROJECT_NAME})
+    endif()
+    # ASCENSION_PGO=GEN/CSGEN (PS4 v00.22): the PS5's profile runtime (compiler-rt's core + gowa_pgo.c, not
+    # instrumented itself; -U__ORBIS__: compiler-rt would shim getenv/setenv/fork for Sony's PS4 SDK, which the kit's
+    # libc has). The kit's link script leaves every section it does not name to lld, which puts it past the data
+    # segment's file image: the profile's data, counters and names go into .data instead, with the __start_/__stop_
+    # bounds the runtime reads (lld makes those only for sections it places itself).
+    if(ASCENSION_PGO STREQUAL "GEN" OR ASCENSION_PGO STREQUAL "CSGEN")
+        set(GOWA_PGO_RT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../pgo" CACHE PATH "The profile runtime (the repository's pgo/)")
+        file(GLOB _pgo_rt "${GOWA_PGO_RT_DIR}/compiler-rt/*.c")
+        if(NOT _pgo_rt OR NOT EXISTS "${GOWA_PGO_RT_DIR}/gowa_pgo.c")
+            message(FATAL_ERROR "ASCENSION_PGO=${ASCENSION_PGO}: no profile runtime in GOWA_PGO_RT_DIR=${GOWA_PGO_RT_DIR}")
+        endif()
+        list(APPEND _pgo_rt "${GOWA_PGO_RT_DIR}/gowa_pgo.c")
+        target_sources(${PROJECT_NAME} PRIVATE ${_pgo_rt})
+        set_source_files_properties(${_pgo_rt} PROPERTIES
+            COMPILE_OPTIONS "-std=gnu11;-U__ORBIS__;-fno-profile-generate;-fno-profile-use;-w"
+            INCLUDE_DIRECTORIES "${GOWA_PGO_RT_DIR}/compiler-rt")
+        file(READ "${PS4_LINK_SCRIPT}" _pgo_ld)
+        if(NOT _pgo_ld MATCHES "__llvm_prf_cnts")
+            set(_pgo_secs "")
+            foreach(sec __llvm_prf_data __llvm_prf_cnts __llvm_prf_names __llvm_prf_bits __llvm_prf_vns
+                        __llvm_prf_vtab __llvm_prf_vnds __llvm_covinit)
+                string(APPEND _pgo_secs "\n\t\t. = ALIGN(8); __start_${sec} = .; KEEP(*(${sec})) __stop_${sec} = .;")
+            endforeach()
+            string(REPLACE "*(.data .data.*)" "*(.data .data.*)${_pgo_secs}" _pgo_ld "${_pgo_ld}")
+            file(WRITE "${PS4_LINK_SCRIPT}" "${_pgo_ld}")
+        endif()
+        message(STATUS "PGO: PS4 profile runtime from ${GOWA_PGO_RT_DIR}, its sections in .data (${PS4_LINK_SCRIPT})")
     endif()
     ps4_kit_app(${PROJECT_NAME})
 endif()

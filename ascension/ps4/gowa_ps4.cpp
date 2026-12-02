@@ -56,15 +56,15 @@ extern "C" void ps5_kit_log_report(char* out, size_t size);
 extern "C" void ps3_fast_clock_set(int on);                    // ps3kit win32_compat.c: the TSC clock (v00.10)
 extern "C" void ps5_kit_pin(const char* prefix, uint64_t mask, char* out, size_t size);   // the lab's "pin"
 extern "C" void ps5_kit_pin_reload(void);                     // PS5_PIN read again (after env.txt)
-// The native PPU functions (ppunative: the lift's ppu_native.cpp, GOWA_PPN); weak: a lift made without them has none
-extern "C" __attribute__((weak)) int ppn_configure(const char* spec, char* out, size_t size);
 extern "C" void ps5_kit_cpumode(const char* arg, char* out, size_t size);   // the lab's "cpumode" (v00.14)
-extern "C" void edge_native_lab(const char* arg, char* out, size_t size);   // the lab's "edge" (host/spu/edge_native.c)
 extern "C" void ps3_fast_clock_report(char* out, size_t size);
 const char* data_dir() { return ps5_kit_data_dir(); }
 #else
 const char* data_dir() { return "/data/GOWA"; }
 #endif
+// The native PPU functions (ppunative: the lift's ppu_native.cpp, GOWA_PPN); weak: a lift made without them has none
+extern "C" __attribute__((weak)) int ppn_configure(const char* spec, char* out, size_t size);
+extern "C" void edge_native_lab(const char* arg, char* out, size_t size);   // the lab's "edge" (host/spu/edge_native.c)
 
 // the lab's "egpu" (host/spu/edge_gpu_light.c, v00.29): EDGE's vertex lighting on the GPU, GOWA_EDGE_GPU live
 extern "C" void edge_gpu_light_lab(const char* arg, char* out, size_t size);
@@ -74,14 +74,13 @@ extern "C" void ld_oc_lab(const char* arg, char* out, size_t size);   // the lab
 extern "C" void gowa_pgo_start(const char* data_dir);
 extern "C" void gowa_pgo_lab(const char* arg, char* out, size_t size);
 #endif
-#if defined(__PROSPERO__)
-// vkd3d (PS5 build, ~/ps5-build/vkd3d-2.1): D3D12 occlusion queries begun and ended inside the Vulkan render pass
-// instead of ending it at every BeginQuery and EndQuery (v00.34). VKD3D_GOWA_INPASS_QUERIES=1 at boot, the lab's
-// "vkq 0|1" live (for command lists Reset afterwards).
-extern "C" void vkd3d_gowa_set_inpass_queries(int on);
-extern "C" int vkd3d_gowa_get_inpass_queries(void);
-extern "C" unsigned int vkd3d_gowa_get_inpass_stats(uint64_t* counters, unsigned int count);
-#endif
+// vkd3d (PS5 build, ~/ps5-build/vkd3d-2.1; PS4 v00.22: the same patch on a copy of ps4-kit's vkd3d,
+// vkd3d-2.1-gowa-ps4.patch): D3D12 occlusion queries begun and ended inside the Vulkan render pass instead of ending
+// it at every BeginQuery and EndQuery (v00.34). VKD3D_GOWA_INPASS_QUERIES=1 at boot, the lab's "vkq 0|1" live (for
+// command lists Reset afterwards). Weak: a PS4 build on the kit's own vkd3d has none ("vkq" says so).
+extern "C" __attribute__((weak)) void vkd3d_gowa_set_inpass_queries(int on);
+extern "C" __attribute__((weak)) int vkd3d_gowa_get_inpass_queries(void);
+extern "C" __attribute__((weak)) unsigned int vkd3d_gowa_get_inpass_stats(uint64_t* counters, unsigned int count);
 
 // "<data folder>/<rel>", in one of eight rotating buffers of the calling thread (a call's users copy it)
 const char* dpath(const char* rel) {
@@ -332,7 +331,13 @@ __attribute__((constructor(200))) void gowa_early() {
     set_default("PS3_NO_SHADOWS", "1");
     // v00.46: 2x (2560x1440) on the PS5: the GPU is ~4% busy; corridor 33.7 fps at 1x, 34.4 at 2x (the user found the
     // picture lacking detail). PS3_RENDER_SCALE=100 in env.txt: 1280x720.
+    // The PS4 (v00.22) stays at 1x: its GPU is a third of the PS5's, and 2x takes four times the render targets'
+    // memory out of the ~4.5 GiB the guest, the heap and the texture cache share. PS3_RENDER_SCALE=200 in env.txt: 2x.
+#if defined(__PROSPERO__)
     set_default("PS3_RENDER_SCALE", "200");
+#else
+    set_default("PS3_RENDER_SCALE", "100");
+#endif
 
     // SPU exits (v00.16): a lifted trampoline exit tail-calls its target when the drain loop would do nothing else with
     // it (SPU_LIFT_DIRECT: the lift rewritten by tools/spu_lift_rewrite.py, with its call ends and MFC channel fast
@@ -393,15 +398,30 @@ __attribute__((constructor(200))) void gowa_early() {
     // round robin already shares a core between threads of one priority; the remote bench at the user's save
     // (1970 draws a frame, v00.16): 14.1 fps with SPU_YIELD_US=2000, 14.5 with 0 (v00.17: 14.6 -> 14.9).
     set_default("SPU_YIELD_US", "0");
+    // 16-bit triangle index lists decoded in one AVX2 pass (W2_IDX; W2_IDX_VERIFY=1 at the save: 168,000 draws per
+    // 5 s checked, 0 mismatches; the walker 17.2 -> 16.9 us a draw). AVX2 only (the CPU is asked: off on the PS4).
+    set_default("W2_IDX", "1");
+    // The walker's vertex and index ring copies with streaming stores and an SFENCE (v00.34, rsx_live_draw.c
+    // ld_copy_nt; the same bytes as memcpy): bench at the user's save, uncapped, 31.9 (min 30.4) -> 32.5 (min 31.1)
+    // fps, the picture right. LD_VCOPY_NT=0: memcpy. AVX2 only (the CPU is asked: memcpy on the PS4).
+    set_default("LD_VCOPY_NT", "1");
+    // v00.40: the placement sweep (ps5_kit.c, PS5_PIN_SWEEP) hung the boot on the console (no RSX packet ever; the
+    // rules alone run fine: corridor 27.0 fps). Off until that is understood; PS5_PIN_SWEEP=1 in env.txt tries it.
+    set_default("PS5_PIN_SWEEP", "0");
+    // Mesa's disk cache as one file per entry: its single-file database (PS5_Vulkan's Mesa's default) made each
+    // pipeline read on the console ~6 ms of blocking I/O; an area entry warmed 112 pipelines in 745 ms (316-354 ms
+    // frames). Multi-file: 112 in 22 ms, worst frame 147 ms, none >= 250 (v00.41 console A/B). The first boot after the
+    // switch refills the cache. (The PS4's Mesa 26.0.8 is multi-file by default.)
+    set_default("MESA_DISK_CACHE_DATABASE", "0");
+    set_default("MESA_DISK_CACHE_MULTI_FILE", "1");
+#endif
+    // From here both consoles (PS4 v00.22: the PS5's switches that do not depend on its CPU or its own libraries).
     // The walker (v00.26): NOP, vertex-constant and program packets stored whole, not word by word (W2_FIFO), and
     // plain FIFO words straight to the dispatcher (W2_LEAN); both exact by construction (rsx_dispatch.c), and
     // W2_FIFO_VERIFY=1 at the user's save: ~1 million checks per 5 s, 0 mismatches. Bench there: the walker 18.6 ->
     // 17.2 us a draw, 18.6 -> 19.1 fps.
     set_default("W2_FIFO", "1");
     set_default("W2_LEAN", "1");
-    // 16-bit triangle index lists decoded in one AVX2 pass (W2_IDX; W2_IDX_VERIFY=1 at the save: 168,000 draws per
-    // 5 s checked, 0 mismatches; the walker 17.2 -> 16.9 us a draw)
-    set_default("W2_IDX", "1");
     // Occlusion (v00.31): the governor still pauses deferring for 2 s after a burst of late answers, but no longer
     // switches the game's occlusion answers off for the rest of the run after three such trips: every run tripped it
     // three times while the level loaded (the GPU busy), and gameplay then drew everything (~1990 draws a frame against
@@ -427,29 +447,20 @@ __attribute__((constructor(200))) void gowa_early() {
     // BeginQuery/EndQuery used to end the Vulkan render pass. Live A/B at the user's save (1,450 draws a frame):
     // render passes ~1,000 -> ~68 a frame, the walker 18.75 -> 17.5 us a draw, the GPU 25 -> 5% busy, counts back in
     // under 1 ms (no watchdog answers), 64% of tested objects hidden as before. VKD3D_GOWA_INPASS_QUERIES=0 in env.txt
-    // or the lab's "vkq 0" (live) brings back the old way.
+    // or the lab's "vkq 0" (live) brings back the old way. The PS4 build links a copy of ps4-kit's vkd3d with the
+    // same patch (v00.22; scripts: GOWA_PS4_VKD3D); on the kit's own vkd3d the variable does nothing.
     set_default("VKD3D_GOWA_INPASS_QUERIES", "1");
-    // The walker's vertex and index ring copies with streaming stores and an SFENCE (v00.34, rsx_live_draw.c
-    // ld_copy_nt; the same bytes as memcpy): bench at the user's save, uncapped, 31.9 (min 30.4) -> 32.5 (min 31.1)
-    // fps, the picture right. LD_VCOPY_NT=0: memcpy.
-    set_default("LD_VCOPY_NT", "1");
     // Texture checks skip a texture nothing wrote since its last hash (v00.35, LD_TEX_WATCH: write-protected guest
     // pages + the fault handler; the file reads into guest memory are bracketed). Verify mode (=2, every skip hashed
     // anyway) 60 s in the user's new area: verify bad 0, faults 0; on: the walker 15.1-15.3 -> 13.6-14.0 us a draw.
-    // LD_TEX_WATCH=0: hash at the 8-frame cadence as before; =2: the verify mode.
+    // LD_TEX_WATCH=0: hash at the 8-frame cadence as before; =2: the verify mode. The PS4 has the same guest window
+    // and fault handler (ps4_vm.c, sceKernelMprotect): on there too from v00.22.
     set_default("LD_TEX_WATCH", "1");
-    // v00.40: the placement sweep (ps5_kit.c, PS5_PIN_SWEEP) hung the boot on the console (no RSX packet ever; the
-    // rules alone run fine: corridor 27.0 fps). Off until that is understood; PS5_PIN_SWEEP=1 in env.txt tries it.
-    set_default("PS5_PIN_SWEEP", "0");
-    // v00.41: pipeline warming on the builders (LD_VKPIPE_WARM, rsx_live_draw.c + vkd3d) hung the boot on the console
-    // (0 game flips); off until fixed. The [hitch+]/[vk-pipe] counters stay.
+    // Pipeline warming on the builders (LD_VKPIPE_WARM, rsx_live_draw.c + vkd3d's vkd3d_gowa_warm_graphics_pipeline;
+    // v00.41's boot hang fixed since): the Vulkan pipeline is made on the PSO builder, not at its first draw on the
+    // walker. The [hitch+]/[vk-pipe] counters stay. On the PS4 with the patched vkd3d copy (v00.22); without it the
+    // function is missing and nothing is warmed. LD_VKPIPE_WARM=0 in env.txt: off.
     set_default("LD_VKPIPE_WARM", "1");
-    // Mesa's disk cache as one file per entry: its single-file database (the default) made each pipeline read on the
-    // console ~6 ms of blocking I/O; an area entry warmed 112 pipelines in 745 ms (316-354 ms frames). Multi-file: 112 in
-    // 22 ms, worst frame 147 ms, none >= 250 (v00.41 console A/B). The first boot after the switch refills the cache.
-    set_default("MESA_DISK_CACHE_DATABASE", "0");
-    set_default("MESA_DISK_CACHE_MULTI_FILE", "1");
-#endif
 
     // New pipelines: the renderer's "floor zero" (its default) holds a frame until every pipeline its draws need is
     // built. v00.07/v00.08 turned it off (LD_FLOOR_ZERO=0: a draw whose pipeline was building was left out) and the
@@ -958,6 +969,9 @@ void* lab_thread(void* arg) {
                 else if (!strncmp(cmd, "spusleep", 8)) lab_spusleep(fd, cmd[8] ? cmd + 9 : "");
 #if defined(__PROSPERO__)
                 else if (!strncmp(cmd, "pin", 3)) lab_pin(fd, cmd[3] ? cmd + 4 : "");
+#endif
+                else if (!strncmp(cmd, "vkq", 3) && !vkd3d_gowa_get_inpass_stats)
+                    lab_say(fd, "vkq: this build's vkd3d has no in-pass occlusion queries\n");
                 else if (!strncmp(cmd, "vkq", 3)) {   // vkq [0|1]: vkd3d's in-pass occlusion queries, its counts
                     static uint64_t last[10];
                     static char out[768];
@@ -981,6 +995,7 @@ void* lab_thread(void* arg) {
                              (unsigned long long)d[7], (unsigned long long)d[8], (unsigned long long)d[9]);
                     lab_say(fd, out);
                 }
+#if defined(__PROSPERO__)
                 else if (!strncmp(cmd, "cpumode", 7)) {
                     static char out[1024];
                     ps5_kit_cpumode(cmd[7] ? cmd + 8 : "", out, sizeof out);
@@ -1024,7 +1039,7 @@ void* lab_thread(void* arg) {
                 else if (!strncmp(cmd, "quit", 4)) break;
                 else lab_say(fd, "commands: stats, log [n], threads, profile [on|off], shot, pool [n [prio]], "
                                  "sched [rr|fifo], spusleep [n], edge [on|off|check [n]|reset], egpu [0|1|2|reset|diag [n]|bin 0|1], "
-                                 "occl [gov 0|1|pct n|hold ms|trips n|timeout ms], vkq [0|1] (PS5), quit\n");
+                                 "occl [gov 0|1|pct n|hold ms|trips n|timeout ms], vkq [0|1], ppn [on|off|+X|-X], quit\n");
                 lab_say(fd, ".\n");
                 len = 0;
                 continue;
