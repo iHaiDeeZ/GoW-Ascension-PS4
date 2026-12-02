@@ -1,0 +1,1800 @@
+diff -ruN ps4kit-build/src/vkd3d-2.1/include/vkd3d.h ps5-build/vkd3d-2.1/include/vkd3d.h
+--- a/include/vkd3d.h	2026-08-24 13:08:15.000000000 +0300
++++ b/include/vkd3d.h	2026-12-01 23:00:53.665803022 +0300
+@@ -492,6 +492,54 @@
+ VKD3D_API HRESULT vkd3d_queue_signal_on_cpu(ID3D12CommandQueue *queue,
+         ID3D12Fence *fence, uint64_t value);
+ 
++/*
++ * PS5 port (God of War: Ascension): D3D12 occlusion queries (OCCLUSION and BINARY_OCCLUSION) begun and ended inside
++ * the Vulkan render pass instead of ending it at every BeginQuery and EndQuery. Counts are the same either way.
++ *
++ * vkd3d_gowa_set_inpass_queries(on) takes effect for direct command lists Reset (or created) afterwards; the
++ * initial value is the environment variable VKD3D_GOWA_INPASS_QUERIES (1 on, anything else or unset: off), read
++ * once, unless the setter is called first. vkd3d_gowa_get_inpass_stats() copies up to count totals since start,
++ * counted per command list and added at its Close, in this order: in-pass begins, old-path begins (in lists with
++ * the switch on), of these reused in the same list, cuts (a render pass ended inside a query), splits (drawn into
++ * after a cut: two Vulkan queries added on the GPU), empty queries, prologue reset commands, prologues, render
++ * passes begun for draws (all direct lists), split results resolved. It returns the number of totals vkd3d keeps.
++ */
++VKD3D_API void vkd3d_gowa_set_inpass_queries(int on);
++VKD3D_API int vkd3d_gowa_get_inpass_queries(void);
++VKD3D_API unsigned int vkd3d_gowa_get_inpass_stats(uint64_t *counters, unsigned int count);
++
++/*
++ * PS5 port (God of War: Ascension, hitches): a graphics pipeline state's Vulkan pipeline is made at its first draw
++ * with each primitive topology, vertex-buffer stride set and depth-stencil view format
++ * (d3d12_command_list_update_graphics_pipeline), on the thread that records the draw, where the driver's compile
++ * (RADV/ACO, or its disk cache) stalls the recording. vkd3d_gowa_warm_graphics_pipeline() makes the pipeline for that
++ * key now, on the calling thread (a pipeline builder), so that the draw finds it made: strides[i] is input slot i's
++ * stride as IASetVertexBuffers will set it, dsv_format the format of the depth-stencil view the draw will bind
++ * (DXGI_FORMAT_UNKNOWN: none). Returns 0 when made or already there, -1 when the state is not a graphics pipeline
++ * or the driver failed. vkd3d_gowa_get_pipeline_stats() copies up to count totals since start, in enum
++ * vkd3d_gowa_pipe_stat order, and returns the number vkd3d keeps.
++ */
++enum vkd3d_gowa_pipe_stat
++{
++    VKD3D_GOWA_PIPE_DRAW_MADE,       /* Vulkan pipelines made at a draw */
++    VKD3D_GOWA_PIPE_DRAW_NS,         /* ... nanoseconds in vkCreateGraphicsPipelines for them */
++    VKD3D_GOWA_PIPE_DRAW_MAX_NS,     /* ... the longest */
++    VKD3D_GOWA_PIPE_DRAW_APP_HIT,    /* ... found in vkd3d's own pipeline cache (creation feedback) */
++    VKD3D_GOWA_PIPE_DRAW_FAST,       /* ... under 1.5 ms otherwise (the driver's disk cache, most likely) */
++    VKD3D_GOWA_PIPE_WARM_MADE,       /* made by vkd3d_gowa_warm_graphics_pipeline */
++    VKD3D_GOWA_PIPE_WARM_NS,
++    VKD3D_GOWA_PIPE_WARM_APP_HIT,
++    VKD3D_GOWA_PIPE_WARM_FAST,
++    VKD3D_GOWA_PIPE_WARM_FOUND,      /* asked for, already made */
++    VKD3D_GOWA_PIPE_WARM_USED,       /* warmed pipelines a draw then used */
++    VKD3D_GOWA_PIPE_DRAW_AFTER_WARM, /* made at a draw for a state that had a warmed pipeline: another key */
++    VKD3D_GOWA_PIPE_WARM_FAILED,
++    VKD3D_GOWA_PIPE_STAT_COUNT,
++};
++VKD3D_API int vkd3d_gowa_warm_graphics_pipeline(ID3D12PipelineState *state, D3D12_PRIMITIVE_TOPOLOGY topology,
++        const UINT *strides, unsigned int stride_count, DXGI_FORMAT dsv_format);
++VKD3D_API unsigned int vkd3d_gowa_get_pipeline_stats(uint64_t *counters, unsigned int count);
++
+ #endif  /* VKD3D_NO_PROTOTYPES */
+ 
+ /*
+diff -ruN ps4kit-build/src/vkd3d-2.1/include/vkd3d_windows.h ps5-build/vkd3d-2.1/include/vkd3d_windows.h
+--- a/include/vkd3d_windows.h	2026-08-24 13:08:15.000000000 +0300
++++ b/include/vkd3d_windows.h	2026-11-30 13:55:20.495836332 +0300
+@@ -190,7 +190,9 @@
+ # define CONTAINING_RECORD(address, type, field) \
+         ((type *)((char *)(address) - offsetof(type, field)))
+ 
+-# ifdef __x86_64__
++# if defined(__PROSPERO__)
++#  define __stdcall  /* the PS5 target has no ms_abi: COM calls in the native convention (all built here) */
++# elif defined(__x86_64__)
+ #  define __stdcall __attribute__((ms_abi))
+ # else
+ #  if (__GNUC__ > 4) || ((__GNUC__ == 4) && (__GNUC_MINOR__ >= 2)) || defined(__APPLE__)
+diff -ruN ps4kit-build/src/vkd3d-2.1/libs/vkd3d/command.c ps5-build/vkd3d-2.1/libs/vkd3d/command.c
+--- a/libs/vkd3d/command.c	2026-05-21 13:13:49.000000000 +0300
++++ b/libs/vkd3d/command.c	2026-12-01 16:50:22.698234192 +0300
+@@ -1721,6 +1721,7 @@
+ 
+     list->allocator = NULL;
+     list->vk_command_buffer = VK_NULL_HANDLE;
++    list->vk_prologue_buffer = VK_NULL_HANDLE;   /* PS5 port: freed with the allocator's command pool */
+ }
+ 
+ static void vkd3d_buffer_destroy(struct vkd3d_buffer *buffer, struct d3d12_device *device)
+@@ -1885,6 +1886,9 @@
+         vkd3d_free(allocator->command_buffers);
+         VK_CALL(vkDestroyCommandPool(device->vk_device, allocator->vk_command_pool, NULL));
+ 
++        /* PS5 port: in-pass occlusion queries */
++        VK_CALL(vkDestroyQueryPool(device->vk_device, allocator->vk_inpass_query_pool, NULL));
++
+         vkd3d_free(allocator);
+ 
+         d3d12_device_release(device);
+@@ -2103,6 +2107,9 @@
+ 
+     allocator->current_command_list = NULL;
+ 
++    allocator->vk_inpass_query_pool = VK_NULL_HANDLE;   /* PS5 port: in-pass occlusion queries */
++    allocator->inpass_query_next = 0;
++
+     d3d12_device_add_ref(allocator->device = device);
+ 
+     return S_OK;
+@@ -2185,7 +2192,17 @@
+     }
+ 
+     if (list->current_render_pass)
++    {
++        /* PS5 port: an occlusion query begun inside this render pass instance must end inside it; draws after
++         * this, up to its EndQuery, are counted in a second query (d3d12_command_list_inpass_begin_cont). */
++        if (list->inpass_state == VKD3D_INPASS_ACTIVE)
++        {
++            VK_CALL(vkCmdEndQuery(list->vk_command_buffer, list->inpass_heap->vk_query_pool, list->inpass_index));
++            list->inpass_state = VKD3D_INPASS_CUT;
++            ++list->inpass_stats[VKD3D_INPASS_STAT_CUTS];
++        }
+         VK_CALL(vkCmdEndRenderPass(list->vk_command_buffer));
++    }
+ 
+     list->current_render_pass = VK_NULL_HANDLE;
+ 
+@@ -2242,6 +2259,469 @@
+     bindings->sampler_heap_id = 0;
+ }
+ 
++/* PS5 port: occlusion queries begun and ended inside the Vulkan render pass ("in-pass queries").
++ *
++ * vkd3d 2.1 ends the render pass at every occlusion BeginQuery (its vkCmdResetQueryPool is legal only outside a
++ * render pass) and again at every EndQuery, and the next draw then begins a new render pass instance after a hazard
++ * barrier. In a direct command list recorded with in-pass queries on (vkd3d_gowa_set_inpass_queries, read at Reset):
++ *  - BeginQuery records nothing in the list. The query's reset goes into a prologue command buffer of the list that
++ *    ExecuteCommandLists submits right before it: each execution of the list resets the queries it begins in-pass
++ *    at its start, whatever was submitted before. A query this recording already used (begun, or resolved) cannot
++ *    be reset at the list's start and takes the old path; so do overlapping occlusion queries.
++ *  - The first draw after BeginQuery begins the Vulkan query inside its render pass instance, right before it.
++ *  - EndQuery ends it there: no render-pass end on either side.
++ *  - A render pass that ends between BeginQuery and EndQuery (a barrier, copy, clear, render-target or pipeline
++ *    render-pass change, a dispatch, a resolve) ends the query with it ("cut"). If the query is drawn into again,
++ *    those draws are counted in a second Vulkan query, begun outside the next render pass (it spans render passes,
++ *    as the old path's query does), and its EndQuery adds the two 64-bit counts on the GPU into the heap's split
++ *    buffer, which ResolveQueryData then copies for that query.
++ * Each query counts the same draws as on the old path, in one or two Vulkan queries. */
++#define VKD3D_INPASS_CONT_QUERY_COUNT 4u
++
++static void d3d12_command_list_inpass_repush_compute_root_descriptors(struct d3d12_command_list *list);
++
++static uint32_t vkd3d_gowa_inpass_mode = ~0u;   /* 0 off, 1 on, ~0u: VKD3D_GOWA_INPASS_QUERIES not read yet */
++static uint64_t vkd3d_gowa_inpass_totals[VKD3D_INPASS_STAT_COUNT];
++
++static bool vkd3d_gowa_inpass_on(void)
++{
++    uint32_t mode = *(volatile uint32_t *)&vkd3d_gowa_inpass_mode;
++
++    if (mode == ~0u)
++    {
++        const char *value = getenv("VKD3D_GOWA_INPASS_QUERIES");
++
++        vkd3d_atomic_compare_exchange_u32(&vkd3d_gowa_inpass_mode, ~0u, value && value[0] == '1');
++        mode = *(volatile uint32_t *)&vkd3d_gowa_inpass_mode;
++    }
++
++    return mode == 1;
++}
++
++/* Takes effect for command lists Reset (or created) afterwards. */
++void vkd3d_gowa_set_inpass_queries(int on)
++{
++    vkd3d_atomic_exchange_u32(&vkd3d_gowa_inpass_mode, on ? 1 : 0);
++}
++
++int vkd3d_gowa_get_inpass_queries(void)
++{
++    return vkd3d_gowa_inpass_on();
++}
++
++/* Totals since start, in enum vkd3d_inpass_stat order (counted per command list, added at its Close). Returns the
++ * number of counters vkd3d has; copies min(count, that). */
++unsigned int vkd3d_gowa_get_inpass_stats(uint64_t *counters, unsigned int count)
++{
++    unsigned int i;
++
++    for (i = 0; i < count && i < VKD3D_INPASS_STAT_COUNT; ++i)
++        counters[i] = vkd3d_atomic_add_fetch_u64(&vkd3d_gowa_inpass_totals[i], 0);
++
++    return VKD3D_INPASS_STAT_COUNT;
++}
++
++static void d3d12_command_list_inpass_add_stats(struct d3d12_command_list *list)
++{
++    unsigned int i;
++
++    for (i = 0; i < VKD3D_INPASS_STAT_COUNT; ++i)
++    {
++        if (list->inpass_stats[i])
++            vkd3d_atomic_add_fetch_u64(&vkd3d_gowa_inpass_totals[i], list->inpass_stats[i]);
++        list->inpass_stats[i] = 0;
++    }
++}
++
++/* The queries of a heap this recording has used so far (begun on either path, or resolved). NULL: out of memory. */
++static uint64_t *d3d12_command_list_inpass_touched(struct d3d12_command_list *list,
++        const struct d3d12_query_heap *heap)
++{
++    size_t i, word_count = (heap->query_count + 63) / 64;
++    struct vkd3d_inpass_touched *touched;
++    uint64_t *bits;
++
++    for (i = 0; i < list->inpass_touched_count; ++i)
++    {
++        if (list->inpass_touched[i].heap == heap)
++            return list->inpass_touched[i].bits;
++    }
++    for (i = 0; i < list->inpass_touched_count; ++i)
++    {
++        touched = &list->inpass_touched[i];
++        if (!touched->heap && touched->word_count >= word_count)
++        {
++            touched->heap = heap;
++            return touched->bits;
++        }
++    }
++
++    if (!(bits = vkd3d_calloc(max(word_count, 1), sizeof(*bits))))
++        return NULL;
++    if (!vkd3d_array_reserve((void **)&list->inpass_touched, &list->inpass_touched_size,
++            list->inpass_touched_count + 1, sizeof(*list->inpass_touched)))
++    {
++        vkd3d_free(bits);
++        return NULL;
++    }
++    touched = &list->inpass_touched[list->inpass_touched_count++];
++    touched->heap = heap;
++    touched->bits = bits;
++    touched->word_count = max(word_count, 1);
++
++    return bits;
++}
++
++static void d3d12_command_list_inpass_touch_range(struct d3d12_command_list *list,
++        const struct d3d12_query_heap *heap, unsigned int start, unsigned int count)
++{
++    unsigned int end, word, first_bit, last_bit;
++    uint64_t *bits, mask;
++
++    if (start >= heap->query_count || !count)
++        return;
++    /* (an out-of-range resolve is the app's error) */
++    end = count > heap->query_count - start ? heap->query_count : start + count;
++    if (!(bits = d3d12_command_list_inpass_touched(list, heap)))
++        return;
++
++    for (word = start / 64; word <= (end - 1) / 64; ++word)
++    {
++        first_bit = word == start / 64 ? start % 64 : 0;
++        last_bit = word == (end - 1) / 64 ? (end - 1) % 64 : 63;
++        mask = (~(uint64_t)0 >> (63 - last_bit)) & (~(uint64_t)0 << first_bit);
++        bits[word] |= mask;
++    }
++}
++
++static void d3d12_command_list_inpass_reset(struct d3d12_command_list *list)
++{
++    struct vkd3d_inpass_touched *touched;
++    size_t i;
++
++    for (i = 0; i < list->inpass_touched_count; ++i)
++    {
++        touched = &list->inpass_touched[i];
++        if (touched->heap)
++        {
++            memset(touched->bits, 0, touched->word_count * sizeof(*touched->bits));
++            touched->heap = NULL;
++        }
++    }
++
++    list->inpass_enabled = list->type == D3D12_COMMAND_LIST_TYPE_DIRECT && vkd3d_gowa_inpass_on();
++    list->inpass_state = VKD3D_INPASS_NONE;
++    list->inpass_heap = NULL;
++    list->inpass_index = 0;
++    list->inpass_flags = 0;
++    list->inpass_cont_pool = VK_NULL_HANDLE;
++    list->inpass_cont_index = 0;
++    list->vk_prologue_buffer = VK_NULL_HANDLE;
++    list->inpass_reset_pool = VK_NULL_HANDLE;
++    list->inpass_reset_first = 0;
++    list->inpass_reset_count = 0;
++    memset(list->inpass_stats, 0, sizeof(list->inpass_stats));
++}
++
++/* The list's prologue command buffer (begun, from the list's allocator, freed with its command buffers) and the
++ * allocator's pool for the second queries of split queries. */
++static bool d3d12_command_list_inpass_prepare(struct d3d12_command_list *list)
++{
++    const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
++    struct d3d12_command_allocator *allocator = list->allocator;
++    VkDevice vk_device = list->device->vk_device;
++    VkCommandBufferAllocateInfo buffer_info;
++    VkCommandBufferBeginInfo begin_info;
++    VkQueryPoolCreateInfo pool_info;
++    VkCommandBuffer vk_buffer;
++    VkResult vr;
++
++    if (list->vk_prologue_buffer)
++        return true;
++    if (!allocator)
++        return false;
++
++    if (!allocator->vk_inpass_query_pool)
++    {
++        pool_info.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
++        pool_info.pNext = NULL;
++        pool_info.flags = 0;
++        pool_info.queryType = VK_QUERY_TYPE_OCCLUSION;
++        pool_info.queryCount = VKD3D_INPASS_CONT_QUERY_COUNT;
++        pool_info.pipelineStatistics = 0;
++        if ((vr = VK_CALL(vkCreateQueryPool(vk_device, &pool_info, NULL, &allocator->vk_inpass_query_pool))) < 0)
++        {
++            ERR("Failed to create a query pool, vr %d.\n", vr);
++            allocator->vk_inpass_query_pool = VK_NULL_HANDLE;
++            return false;
++        }
++    }
++
++    if (!vkd3d_array_reserve((void **)&allocator->command_buffers, &allocator->command_buffers_size,
++            allocator->command_buffer_count + 1, sizeof(*allocator->command_buffers)))
++        return false;
++
++    buffer_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
++    buffer_info.pNext = NULL;
++    buffer_info.commandPool = allocator->vk_command_pool;
++    buffer_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
++    buffer_info.commandBufferCount = 1;
++    if ((vr = VK_CALL(vkAllocateCommandBuffers(vk_device, &buffer_info, &vk_buffer))) < 0)
++    {
++        ERR("Failed to allocate a command buffer, vr %d.\n", vr);
++        return false;
++    }
++
++    begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
++    begin_info.pNext = NULL;
++    begin_info.flags = 0;
++    begin_info.pInheritanceInfo = NULL;
++    if ((vr = VK_CALL(vkBeginCommandBuffer(vk_buffer, &begin_info))) < 0)
++    {
++        ERR("Failed to begin a command buffer, vr %d.\n", vr);
++        VK_CALL(vkFreeCommandBuffers(vk_device, allocator->vk_command_pool, 1, &vk_buffer));
++        return false;
++    }
++
++    allocator->command_buffers[allocator->command_buffer_count++] = vk_buffer;
++    list->vk_prologue_buffer = vk_buffer;
++
++    return true;
++}
++
++static void d3d12_command_list_inpass_flush_resets(struct d3d12_command_list *list)
++{
++    const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
++
++    if (!list->inpass_reset_count)
++        return;
++
++    VK_CALL(vkCmdResetQueryPool(list->vk_prologue_buffer, list->inpass_reset_pool,
++            list->inpass_reset_first, list->inpass_reset_count));
++    list->inpass_reset_count = 0;
++    ++list->inpass_stats[VKD3D_INPASS_STAT_RESET_RUNS];
++}
++
++/* Consecutive queries (the usual ring of indices) are reset by one command. */
++static void d3d12_command_list_inpass_add_reset(struct d3d12_command_list *list, VkQueryPool pool,
++        unsigned int index)
++{
++    if (list->inpass_reset_count && list->inpass_reset_pool == pool
++            && index == list->inpass_reset_first + list->inpass_reset_count)
++    {
++        ++list->inpass_reset_count;
++        return;
++    }
++
++    d3d12_command_list_inpass_flush_resets(list);
++    list->inpass_reset_pool = pool;
++    list->inpass_reset_first = index;
++    list->inpass_reset_count = 1;
++}
++
++/* BeginQuery of an occlusion query in a list with in-pass queries on. false: the old path records it. */
++static bool d3d12_command_list_inpass_begin(struct d3d12_command_list *list, struct d3d12_query_heap *heap,
++        D3D12_QUERY_TYPE type, unsigned int index)
++{
++    uint64_t *touched, bit;
++
++    if (heap->type != D3D12_QUERY_HEAP_TYPE_OCCLUSION || index >= heap->query_count
++            || !(touched = d3d12_command_list_inpass_touched(list, heap)))
++        return false;
++
++    /* Used before in this recording: its reset in the prologue would come before that use. */
++    bit = (uint64_t)1 << (index % 64);
++    if (touched[index / 64] & bit)
++    {
++        ++list->inpass_stats[VKD3D_INPASS_STAT_REUSED];
++        return false;
++    }
++    touched[index / 64] |= bit;
++
++    /* Another occlusion query still open (overlapping queries; Vulkan has one active per type): the old path, as
++     * vkd3d always recorded them. */
++    if (list->inpass_state != VKD3D_INPASS_NONE)
++        return false;
++
++    if (!d3d12_query_heap_split_ready(heap) || !d3d12_command_list_inpass_prepare(list))
++        return false;
++
++    d3d12_command_list_inpass_add_reset(list, heap->vk_query_pool, index);
++
++    list->inpass_state = VKD3D_INPASS_PENDING;
++    list->inpass_heap = heap;
++    list->inpass_index = index;
++    list->inpass_flags = type == D3D12_QUERY_TYPE_OCCLUSION ? VK_QUERY_CONTROL_PRECISE_BIT : 0;
++    ++list->inpass_stats[VKD3D_INPASS_STAT_INPASS_BEGINS];
++
++    return true;
++}
++
++/* At a draw, inside its render pass instance: the query begins right before it. */
++static void d3d12_command_list_inpass_begin_vk(struct d3d12_command_list *list)
++{
++    const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
++
++    VK_CALL(vkCmdBeginQuery(list->vk_command_buffer, list->inpass_heap->vk_query_pool,
++            list->inpass_index, list->inpass_flags));
++    list->inpass_state = VKD3D_INPASS_ACTIVE;
++}
++
++/* At a draw after a cut, outside a render pass, before the draw's render pass begins: the rest of the query is
++ * counted in a second query that spans render passes. Reset, begun, ended and copied out in this command buffer. */
++static void d3d12_command_list_inpass_begin_cont(struct d3d12_command_list *list)
++{
++    const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
++    struct d3d12_command_allocator *allocator = list->allocator;
++    unsigned int index;
++
++    if (!allocator || !allocator->vk_inpass_query_pool)
++    {
++        ERR("No query for the rest of a split occlusion query.\n");
++        return;
++    }
++
++    index = allocator->inpass_query_next++ % VKD3D_INPASS_CONT_QUERY_COUNT;
++    VK_CALL(vkCmdResetQueryPool(list->vk_command_buffer, allocator->vk_inpass_query_pool, index, 1));
++    VK_CALL(vkCmdBeginQuery(list->vk_command_buffer, allocator->vk_inpass_query_pool, index, list->inpass_flags));
++    list->inpass_cont_pool = allocator->vk_inpass_query_pool;
++    list->inpass_cont_index = index;
++    list->inpass_state = VKD3D_INPASS_CONT;
++    ++list->inpass_stats[VKD3D_INPASS_STAT_SPLITS];
++}
++
++static void d3d12_command_list_inpass_barrier(struct d3d12_command_list *list,
++        VkPipelineStageFlags src_stages, VkAccessFlags src_access,
++        VkPipelineStageFlags dst_stages, VkAccessFlags dst_access)
++{
++    const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
++    VkMemoryBarrier barrier;
++
++    barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
++    barrier.pNext = NULL;
++    barrier.srcAccessMask = src_access;
++    barrier.dstAccessMask = dst_access;
++    VK_CALL(vkCmdPipelineBarrier(list->vk_command_buffer, src_stages, dst_stages, 0, 1, &barrier, 0, NULL, 0, NULL));
++}
++
++/* EndQuery of a split query, outside a render pass, both queries ended: its count (the two added) goes into the
++ * heap's split buffer, from where ResolveQueryData copies it until the query is begun again. */
++static void d3d12_command_list_inpass_add_split(struct d3d12_command_list *list)
++{
++    const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
++    struct d3d12_query_heap *heap = list->inpass_heap;
++    struct d3d12_device *device = list->device;
++    VkCommandBuffer vk_buffer = list->vk_command_buffer;
++    VkBufferCopy copy;
++
++    /* The scratch and this query's slot may still be read or written by an earlier split or resolve. */
++    d3d12_command_list_inpass_barrier(list,
++            VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
++            VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT,
++            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
++    VK_CALL(vkCmdCopyQueryPoolResults(vk_buffer, heap->vk_query_pool, list->inpass_index, 1,
++            heap->vk_split_buffer, 0, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
++    VK_CALL(vkCmdCopyQueryPoolResults(vk_buffer, list->inpass_cont_pool, list->inpass_cont_index, 1,
++            heap->vk_split_buffer, sizeof(uint64_t), sizeof(uint64_t),
++            VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
++    d3d12_command_list_inpass_barrier(list, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
++            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
++
++    /* As ClearUnorderedAccessView: the list's compute pipeline and descriptor tables are bound again at its next
++     * dispatch; its root descriptors are pushed again right after this one (no push constants are used, so root
++     * constants are left as they are; graphics bindings are not touched). Predication would skip the dispatch. */
++    d3d12_command_list_invalidate_current_pipeline(list);
++    d3d12_command_list_invalidate_bindings(list, list->state);
++    d3d12_command_list_invalidate_root_parameters(list, VKD3D_PIPELINE_BIND_POINT_COMPUTE);
++    if (list->is_predicated)
++        VK_CALL(vkCmdEndConditionalRenderingEXT(vk_buffer));
++    VK_CALL(vkCmdBindPipeline(vk_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, device->vk_query_sum_pipeline));
++    VK_CALL(vkCmdBindDescriptorSets(vk_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
++            device->vk_query_sum_pipeline_layout, 0, 1, &heap->vk_split_descriptor_set, 0, NULL));
++    VK_CALL(vkCmdDispatch(vk_buffer, 1, 1, 1));
++    if (list->is_predicated)
++        VK_CALL(vkCmdBeginConditionalRenderingEXT(vk_buffer, &list->predicate_info));
++    d3d12_command_list_inpass_repush_compute_root_descriptors(list);
++
++    d3d12_command_list_inpass_barrier(list, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
++            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
++    copy.srcOffset = 2 * sizeof(uint64_t);
++    copy.dstOffset = VKD3D_QUERY_SPLIT_SCRATCH_SIZE + (VkDeviceSize)list->inpass_index * sizeof(uint64_t);
++    copy.size = sizeof(uint64_t);
++    VK_CALL(vkCmdCopyBuffer(vk_buffer, heap->vk_split_buffer, heap->vk_split_buffer, 1, &copy));
++    d3d12_command_list_inpass_barrier(list, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
++            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
++
++    d3d12_query_heap_set_split(heap, list->inpass_index, true);
++}
++
++/* EndQuery of the list's in-pass query (or Close with it still open: then nothing is marked available). */
++static void d3d12_command_list_inpass_end(struct d3d12_command_list *list, bool end_query)
++{
++    const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
++    VkQueryPool vk_pool = list->inpass_heap ? list->inpass_heap->vk_query_pool : VK_NULL_HANDLE;
++
++    switch (list->inpass_state)
++    {
++        case VKD3D_INPASS_PENDING:
++            /* No draw since BeginQuery: the count is 0. Begun and ended here (inside or outside a render pass)
++             * so that the query reset by the prologue becomes available, as on the old path. */
++            VK_CALL(vkCmdBeginQuery(list->vk_command_buffer, vk_pool, list->inpass_index, list->inpass_flags));
++            VK_CALL(vkCmdEndQuery(list->vk_command_buffer, vk_pool, list->inpass_index));
++            ++list->inpass_stats[VKD3D_INPASS_STAT_EMPTY];
++            break;
++
++        case VKD3D_INPASS_ACTIVE:
++            /* still inside the render pass instance it began in (any render-pass end makes it CUT) */
++            VK_CALL(vkCmdEndQuery(list->vk_command_buffer, vk_pool, list->inpass_index));
++            break;
++
++        case VKD3D_INPASS_CUT:
++            /* ended where its render pass ended; nothing drawn since */
++            break;
++
++        case VKD3D_INPASS_CONT:
++            /* the second query began outside a render pass and ends outside one */
++            d3d12_command_list_end_current_render_pass(list);
++            VK_CALL(vkCmdEndQuery(list->vk_command_buffer, list->inpass_cont_pool, list->inpass_cont_index));
++            if (end_query)
++                d3d12_command_list_inpass_add_split(list);
++            break;
++
++        case VKD3D_INPASS_NONE:
++            break;
++    }
++
++    list->inpass_state = VKD3D_INPASS_NONE;
++    list->inpass_heap = NULL;
++    list->inpass_cont_pool = VK_NULL_HANDLE;
++}
++
++/* Close, after the render pass has ended: a query left open (no EndQuery in this list, which D3D12 does not allow)
++ * is ended so that no Vulkan query stays active or reset-but-never-ended; the prologue is finished. */
++static void d3d12_command_list_inpass_close(struct d3d12_command_list *list)
++{
++    const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
++    VkResult vr;
++
++    if (list->inpass_state != VKD3D_INPASS_NONE)
++        d3d12_command_list_inpass_end(list, false);
++
++    if (list->vk_prologue_buffer)
++    {
++        d3d12_command_list_inpass_flush_resets(list);
++        if ((vr = VK_CALL(vkEndCommandBuffer(list->vk_prologue_buffer))) < 0)
++        {
++            ERR("Failed to end the query reset command buffer, vr %d.\n", vr);
++            list->vk_prologue_buffer = VK_NULL_HANDLE;
++            list->is_valid = false;
++        }
++        ++list->inpass_stats[VKD3D_INPASS_STAT_PROLOGUES];
++    }
++
++    d3d12_command_list_inpass_add_stats(list);
++}
++
+ static bool vk_barrier_parameters_from_d3d12_resource_state(unsigned int state, unsigned int stencil_state,
+         const struct d3d12_resource *resource, VkQueueFlags vk_queue_flags, const struct vkd3d_vulkan_info *vk_info,
+         VkAccessFlags *access_mask, VkPipelineStageFlags *stage_flags, VkImageLayout *image_layout,
+@@ -2561,6 +3041,7 @@
+     if (!refcount)
+     {
+         struct d3d12_device *device = list->device;
++        size_t i;
+ 
+         vkd3d_private_store_destroy(&list->private_store);
+ 
+@@ -2574,6 +3055,11 @@
+         vkd3d_resource_list_cleanup(&list->rtv_resources_since_last_barrier);
+         vkd3d_resource_list_cleanup(&list->dsv_resources_since_last_barrier);
+ 
++        /* PS5 port: in-pass occlusion queries (the prologue command buffer is the allocator's) */
++        for (i = 0; i < list->inpass_touched_count; ++i)
++            vkd3d_free(list->inpass_touched[i].bits);
++        vkd3d_free(list->inpass_touched);
++
+         vkd3d_free(list);
+ 
+         d3d12_device_release(device);
+@@ -2657,6 +3143,7 @@
+     vk_procs = &list->device->vk_procs;
+ 
+     d3d12_command_list_end_current_render_pass(list);
++    d3d12_command_list_inpass_close(list);   /* PS5 port: in-pass occlusion queries */
+     if (list->is_predicated)
+         VK_CALL(vkCmdEndConditionalRenderingEXT(list->vk_command_buffer));
+ 
+@@ -2714,6 +3201,8 @@
+     list->pso_render_pass = VK_NULL_HANDLE;
+     list->current_render_pass = VK_NULL_HANDLE;
+ 
++    d3d12_command_list_inpass_reset(list);   /* PS5 port: reads vkd3d_gowa_set_inpass_queries' switch */
++
+     vkd3d_pipeline_bindings_cleanup(&list->pipeline_bindings[VKD3D_PIPELINE_BIND_POINT_COMPUTE]);
+     vkd3d_pipeline_bindings_cleanup(&list->pipeline_bindings[VKD3D_PIPELINE_BIND_POINT_GRAPHICS]);
+     memset(list->pipeline_bindings, 0, sizeof(list->pipeline_bindings));
+@@ -2852,7 +3341,11 @@
+ {
+     const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
+ 
+-    vkd3d_cond_signal(&list->device->worker_cond);
++    /* PS5 port: a signal that finds the worker asleep is an _umtx_op wake system call (~3 us on the PS5), one a
++     * draw. The worker only flushes descriptor heaps ahead of time; ExecuteCommandLists flushes every heap the list
++     * used before it submits (command_list_flush_vk_heap_updates), so wake it every 64th call. */
++    if (!(++list->worker_signal_count & 63))
++        vkd3d_cond_signal(&list->device->worker_cond);
+ 
+     if (list->current_pipeline != VK_NULL_HANDLE)
+         return true;
+@@ -2875,7 +3368,8 @@
+     VkRenderPass vk_render_pass;
+     VkPipeline vk_pipeline;
+ 
+-    vkd3d_cond_signal(&list->device->worker_cond);
++    if (!(++list->worker_signal_count & 63))   /* PS5 port: see d3d12_command_list_update_compute_pipeline */
++        vkd3d_cond_signal(&list->device->worker_cond);
+ 
+     if (list->current_pipeline != VK_NULL_HANDLE)
+         return true;
+@@ -3220,6 +3714,46 @@
+     bindings->push_descriptor_dirty_mask = 0;
+ }
+ 
++/* PS5 port: an in-pass query's sum dispatch binds its own descriptor set to set 0 of the compute bind point, which
++ * disturbs the compute root descriptors vkd3d pushed there with VK_KHR_push_descriptor (it pushes them once, when
++ * they are set): they are pushed again with the current compute root signature. */
++static void d3d12_command_list_inpass_repush_compute_root_descriptors(struct d3d12_command_list *list)
++{
++    struct vkd3d_pipeline_bindings *bindings = &list->pipeline_bindings[VKD3D_PIPELINE_BIND_POINT_COMPUTE];
++    VkWriteDescriptorSet descriptor_writes[ARRAY_SIZE(bindings->pushed_root_descriptors)];
++    const struct d3d12_root_signature *root_signature = bindings->root_signature;
++    const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
++    const struct d3d12_root_parameter *root_parameter;
++    unsigned int i, count = 0;
++
++    if (!root_signature || !bindings->pushed_root_descriptor_mask || !list->device->vk_info.KHR_push_descriptor)
++        return;
++
++    for (i = 0; i < ARRAY_SIZE(bindings->pushed_root_descriptors); ++i)
++    {
++        if (!(bindings->pushed_root_descriptor_mask & (1u << i)))
++            continue;
++
++        root_parameter = root_signature_get_root_descriptor(root_signature, i);
++        if (root_parameter->parameter_type == D3D12_ROOT_PARAMETER_TYPE_CBV)
++        {
++            if (!vk_write_descriptor_set_from_root_descriptor(&descriptor_writes[count], root_parameter, NULL,
++                    NULL, &bindings->pushed_root_descriptors[i].cbv))
++                continue;
++        }
++        else if (!vk_write_descriptor_set_from_root_descriptor(&descriptor_writes[count], root_parameter, NULL,
++                &bindings->pushed_root_descriptors[i].vk_buffer_view, NULL))
++        {
++            continue;
++        }
++        ++count;
++    }
++
++    if (count)
++        VK_CALL(vkCmdPushDescriptorSetKHR(list->vk_command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
++                root_signature->vk_pipeline_layout, 0, count, descriptor_writes));
++}
++
+ static void d3d12_command_list_update_uav_counter_descriptors(struct d3d12_command_list *list,
+         enum vkd3d_pipeline_bind_point bind_point)
+ {
+@@ -3543,8 +4077,8 @@
+             VK_DEPENDENCY_BY_REGION_BIT, 1, &barrier, 0, NULL, 0, NULL));
+     if (colour)
+         vkd3d_resource_list_clear(&list->rtv_resources_since_last_barrier);
+-    if (depth)
+-        vkd3d_resource_list_clear(&list->rtv_resources_since_last_barrier);
++    if (depth)   /* PS5 port: vkd3d 2.1 cleared the RTV list here too, so the DSV list only ever grew */
++        vkd3d_resource_list_clear(&list->dsv_resources_since_last_barrier);
+ }
+ 
+ static void d3d12_command_list_check_render_pass_hazards(struct d3d12_command_list *list)
+@@ -3605,10 +4139,19 @@
+     d3d12_command_list_update_descriptors(list, VKD3D_PIPELINE_BIND_POINT_GRAPHICS);
+ 
+     if (list->current_render_pass != VK_NULL_HANDLE)
++    {
++        /* PS5 port: the first draw of an in-pass occlusion query begins it, inside this render pass instance */
++        if (list->inpass_state == VKD3D_INPASS_PENDING)
++            d3d12_command_list_inpass_begin_vk(list);
+         return true;
++    }
+ 
+     d3d12_command_list_check_render_pass_hazards(list);
+ 
++    /* PS5 port: drawn into again after its render pass ended: the rest of the query, outside the new render pass */
++    if (list->inpass_state == VKD3D_INPASS_CUT)
++        d3d12_command_list_inpass_begin_cont(list);
++
+     vk_render_pass = list->pso_render_pass;
+     VKD3D_ASSERT(vk_render_pass);
+ 
+@@ -3625,6 +4168,7 @@
+     VK_CALL(vkCmdBeginRenderPass(list->vk_command_buffer, &begin_desc, VK_SUBPASS_CONTENTS_INLINE));
+ 
+     list->current_render_pass = vk_render_pass;
++    ++list->inpass_stats[VKD3D_INPASS_STAT_RENDER_PASSES];
+ 
+     graphics = &list->state->u.graphics;
+     if (graphics->xfb_enabled)
+@@ -3641,6 +4185,10 @@
+         VK_CALL(vkCmdSetDepthBounds(list->vk_command_buffer, 0.0f, 1.0f));
+     }
+ 
++    /* PS5 port: see above */
++    if (list->inpass_state == VKD3D_INPASS_PENDING)
++        d3d12_command_list_inpass_begin_vk(list);
++
+     return true;
+ }
+ 
+@@ -4731,6 +5279,7 @@
+         return;
+ 
+     bindings->root_signature = root_signature;
++    bindings->pushed_root_descriptor_mask = 0;   /* PS5 port: a new root signature's root descriptors are set anew */
+ 
+     d3d12_command_list_invalidate_root_parameters(list, bind_point);
+ }
+@@ -4908,6 +5457,12 @@
+         vk_write_descriptor_set_from_root_descriptor(&descriptor_write, root_parameter, NULL, NULL, &buffer_info);
+         VK_CALL(vkCmdPushDescriptorSetKHR(list->vk_command_buffer, bindings->vk_bind_point,
+                 root_signature->vk_pipeline_layout, 0, 1, &descriptor_write));
++        if (bind_point == VKD3D_PIPELINE_BIND_POINT_COMPUTE && index < ARRAY_SIZE(bindings->pushed_root_descriptors))
++        {
++            /* PS5 port: see d3d12_command_list_inpass_repush_compute_root_descriptors */
++            bindings->pushed_root_descriptors[index].cbv = buffer_info;
++            bindings->pushed_root_descriptor_mask |= 1u << index;
++        }
+     }
+     else
+     {
+@@ -4980,6 +5535,12 @@
+         vk_write_descriptor_set_from_root_descriptor(&descriptor_write, root_parameter, NULL, &vk_buffer_view, NULL);
+         VK_CALL(vkCmdPushDescriptorSetKHR(list->vk_command_buffer, bindings->vk_bind_point,
+                 root_signature->vk_pipeline_layout, 0, 1, &descriptor_write));
++        if (bind_point == VKD3D_PIPELINE_BIND_POINT_COMPUTE && index < ARRAY_SIZE(bindings->pushed_root_descriptors))
++        {
++            /* PS5 port: see d3d12_command_list_inpass_repush_compute_root_descriptors */
++            bindings->pushed_root_descriptors[index].vk_buffer_view = vk_buffer_view;
++            bindings->pushed_root_descriptor_mask |= 1u << index;
++        }
+     }
+     else
+     {
+@@ -5907,6 +6468,19 @@
+ 
+     vk_procs = &list->device->vk_procs;
+ 
++    if (type == D3D12_QUERY_TYPE_OCCLUSION || type == D3D12_QUERY_TYPE_BINARY_OCCLUSION)
++    {
++        /* PS5 port: this use of the query is counted in its pool slot again, not in the split buffer */
++        d3d12_query_heap_set_split(query_heap, index, false);
++
++        if (list->inpass_enabled)
++        {
++            if (d3d12_command_list_inpass_begin(list, query_heap, type, index))
++                return;
++            ++list->inpass_stats[VKD3D_INPASS_STAT_OLD_BEGINS];
++        }
++    }
++
+     d3d12_command_list_end_current_render_pass(list);
+ 
+     VK_CALL(vkCmdResetQueryPool(list->vk_command_buffer, query_heap->vk_query_pool, index, 1));
+@@ -5936,6 +6510,15 @@
+ 
+     vk_procs = &list->device->vk_procs;
+ 
++    /* PS5 port: the list's in-pass occlusion query ends without ending the render pass */
++    if (list->inpass_state != VKD3D_INPASS_NONE && list->inpass_heap == query_heap && list->inpass_index == index
++            && (type == D3D12_QUERY_TYPE_OCCLUSION || type == D3D12_QUERY_TYPE_BINARY_OCCLUSION))
++    {
++        d3d12_command_list_inpass_end(list, true);
++        d3d12_query_heap_mark_result_as_available(query_heap, index);
++        return;
++    }
++
+     d3d12_command_list_end_current_render_pass(list);
+ 
+     d3d12_query_heap_mark_result_as_available(query_heap, index);
+@@ -5978,8 +6561,10 @@
+     struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList6(iface);
+     struct d3d12_resource *buffer = unsafe_impl_from_ID3D12Resource(dst_buffer);
+     const struct vkd3d_vk_device_procs *vk_procs;
+-    unsigned int i, first, count;
++    unsigned int i, first, count, split_count;
++    VkBufferCopy split_copies[16];
+     VkDeviceSize offset, stride;
++    const uint64_t *split_mask;
+ 
+     TRACE("iface %p, heap %p, type %#x, start_index %u, query_count %u, "
+             "dst_buffer %p, aligned_dst_buffer_offset %#"PRIx64".\n",
+@@ -6006,6 +6591,13 @@
+ 
+     d3d12_command_list_end_current_render_pass(list);
+ 
++    /* PS5 port: in-pass occlusion queries. A query resolved in this recording cannot be reset at its start any more
++     * (a later in-pass BeginQuery of it takes the old path), and a split query's count is in the split buffer. */
++    if (list->inpass_enabled && query_heap->type == D3D12_QUERY_HEAP_TYPE_OCCLUSION)
++        d3d12_command_list_inpass_touch_range(list, query_heap, start_index, query_count);
++    split_mask = d3d12_query_heap_split_mask(query_heap);
++    split_count = 0;
++
+     stride = get_query_stride(type);
+ 
+     count = 0;
+@@ -6013,7 +6605,9 @@
+     offset = aligned_dst_buffer_offset;
+     for (i = 0; i < query_count; ++i)
+     {
+-        if (d3d12_query_heap_is_result_available(query_heap, start_index + i))
++        bool available = d3d12_query_heap_is_result_available(query_heap, start_index + i);
++
++        if (available && !(split_mask && d3d12_query_heap_is_split(query_heap, start_index + i)))
+         {
+             ++count;
+         }
+@@ -6029,14 +6623,32 @@
+             first = start_index + i;
+             offset = aligned_dst_buffer_offset + i * stride;
+ 
+-            /* We cannot copy query results if a query was not issued:
+-             *
+-             *   "If the query does not become available in a finite amount of
+-             *   time (e.g. due to not issuing a query since the last reset),
+-             *   a VK_ERROR_DEVICE_LOST error may occur."
+-             */
+-            VK_CALL(vkCmdFillBuffer(list->vk_command_buffer,
+-                    buffer->u.vk_buffer, offset, stride, 0x00000000));
++            if (available)
++            {
++                /* PS5 port: a split in-pass query, its two counts added at its EndQuery */
++                split_copies[split_count].srcOffset = VKD3D_QUERY_SPLIT_SCRATCH_SIZE
++                        + (VkDeviceSize)(start_index + i) * sizeof(uint64_t);
++                split_copies[split_count].dstOffset = offset;
++                split_copies[split_count].size = sizeof(uint64_t);
++                if (++split_count == ARRAY_SIZE(split_copies))
++                {
++                    VK_CALL(vkCmdCopyBuffer(list->vk_command_buffer, query_heap->vk_split_buffer,
++                            buffer->u.vk_buffer, split_count, split_copies));
++                    list->inpass_stats[VKD3D_INPASS_STAT_SPLIT_RESOLVES] += split_count;
++                    split_count = 0;
++                }
++            }
++            else
++            {
++                /* We cannot copy query results if a query was not issued:
++                 *
++                 *   "If the query does not become available in a finite amount of
++                 *   time (e.g. due to not issuing a query since the last reset),
++                 *   a VK_ERROR_DEVICE_LOST error may occur."
++                 */
++                VK_CALL(vkCmdFillBuffer(list->vk_command_buffer,
++                        buffer->u.vk_buffer, offset, stride, 0x00000000));
++            }
+ 
+             ++first;
+             offset += stride;
+@@ -6049,6 +6661,13 @@
+                 query_heap->vk_query_pool, first, count, buffer->u.vk_buffer,
+                 offset, stride, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
+     }
++
++    if (split_count)
++    {
++        VK_CALL(vkCmdCopyBuffer(list->vk_command_buffer, query_heap->vk_split_buffer,
++                buffer->u.vk_buffer, split_count, split_copies));
++        list->inpass_stats[VKD3D_INPASS_STAT_SPLIT_RESOLVES] += split_count;
++    }
+ }
+ 
+ static void STDMETHODCALLTYPE d3d12_command_list_SetPredication(ID3D12GraphicsCommandList6 *iface,
+@@ -6115,6 +6734,7 @@
+             VK_CALL(vkCmdEndConditionalRenderingEXT(list->vk_command_buffer));
+         VK_CALL(vkCmdBeginConditionalRenderingEXT(list->vk_command_buffer, &cond_info));
+         list->is_predicated = true;
++        list->predicate_info = cond_info;   /* PS5 port: begun again after an in-pass query's sum dispatch */
+     }
+     else if (list->is_predicated)
+     {
+@@ -6983,9 +7603,9 @@
+ {
+     struct d3d12_command_queue *command_queue = impl_from_ID3D12CommandQueue(iface);
+     struct d3d12_command_list *cmd_list;
++    unsigned int i, buffer_count;
+     struct vkd3d_cs_op_data *op;
+     VkCommandBuffer *buffers;
+-    unsigned int i;
+ 
+     TRACE("iface %p, command_list_count %u, command_lists %p.\n",
+             iface, command_list_count, command_lists);
+@@ -6993,13 +7613,14 @@
+     if (!command_list_count)
+         return;
+ 
+-    if (!(buffers = vkd3d_calloc(command_list_count, sizeof(*buffers))))
++    /* PS5 port: room for a prologue per list (in-pass occlusion queries) */
++    if (!(buffers = vkd3d_calloc(2 * (size_t)command_list_count, sizeof(*buffers))))
+     {
+         ERR("Failed to allocate command buffer array.\n");
+         return;
+     }
+ 
+-    for (i = 0; i < command_list_count; ++i)
++    for (i = 0, buffer_count = 0; i < command_list_count; ++i)
+     {
+         cmd_list = unsafe_impl_from_ID3D12CommandList(command_lists[i]);
+ 
+@@ -7013,7 +7634,11 @@
+ 
+         command_list_flush_vk_heap_updates(cmd_list);
+ 
+-        buffers[i] = cmd_list->vk_command_buffer;
++        /* PS5 port: a list that began occlusion queries inside render passes resets them in its own prologue,
++         * submitted right before it, every time it is executed */
++        if (cmd_list->vk_prologue_buffer)
++            buffers[buffer_count++] = cmd_list->vk_prologue_buffer;
++        buffers[buffer_count++] = cmd_list->vk_command_buffer;
+     }
+ 
+     vkd3d_mutex_lock(&command_queue->op_mutex);
+@@ -7025,7 +7650,7 @@
+     }
+     op->opcode = VKD3D_CS_OP_EXECUTE;
+     op->u.execute.buffers = buffers;
+-    op->u.execute.buffer_count = command_list_count;
++    op->u.execute.buffer_count = buffer_count;
+ 
+     d3d12_command_queue_submit_locked(command_queue);
+ 
+diff -ruN ps4kit-build/src/vkd3d-2.1/libs/vkd3d/device.c ps5-build/vkd3d-2.1/libs/vkd3d/device.c
+--- a/libs/vkd3d/device.c	2026-08-24 13:08:15.000000000 +0300
++++ b/libs/vkd3d/device.c	2026-12-01 16:50:22.699438853 +0300
+@@ -3164,6 +3164,7 @@
+         vkd3d_cleanup_format_info(device);
+         vkd3d_vk_descriptor_heap_layouts_cleanup(device);
+         vkd3d_uav_clear_state_cleanup(&device->uav_clear_state, device);
++        vkd3d_query_sum_state_cleanup(device);
+         vkd3d_destroy_null_resources(&device->null_resources, device);
+         vkd3d_gpu_va_allocator_cleanup(&device->gpu_va_allocator);
+         vkd3d_render_pass_cache_cleanup(&device->render_pass_cache, device);
+@@ -5700,6 +5701,9 @@
+ 
+     device_init_descriptor_pool_sizes(device);
+ 
++    /* PS5 port: in-pass occlusion queries; a failure only keeps them on the old path */
++    vkd3d_query_sum_state_init(device);
++
+     if ((device->parent = create_info->parent))
+         IUnknown_AddRef(device->parent);
+ 
+diff -ruN ps4kit-build/src/vkd3d-2.1/libs/vkd3d/resource.c ps5-build/vkd3d-2.1/libs/vkd3d/resource.c
+--- a/libs/vkd3d/resource.c	2026-02-19 14:07:11.000000000 +0300
++++ b/libs/vkd3d/resource.c	2026-12-01 16:50:22.699981678 +0300
+@@ -4527,6 +4527,13 @@
+ 
+         VK_CALL(vkDestroyQueryPool(device->vk_device, heap->vk_query_pool, NULL));
+ 
++        /* PS5 port: in-pass occlusion queries */
++        VK_CALL(vkDestroyDescriptorPool(device->vk_device, heap->vk_split_descriptor_pool, NULL));
++        VK_CALL(vkDestroyBuffer(device->vk_device, heap->vk_split_buffer, NULL));
++        VK_CALL(vkFreeMemory(device->vk_device, heap->vk_split_memory, NULL));
++        vkd3d_free(heap->split_mask);
++        vkd3d_mutex_destroy(&heap->split_mutex);
++
+         vkd3d_free(heap);
+ 
+         d3d12_device_release(device);
+@@ -4535,6 +4542,153 @@
+     return refcount;
+ }
+ 
++/* PS5 port, in-pass occlusion queries: the split buffer (VKD3D_QUERY_SPLIT_SCRATCH_SIZE bytes of scratch for the
++ * query-sum shader, then one uint64_t per query), its descriptor set (the scratch, for the shader; written once),
++ * and the split mask. Made at the heap's first in-pass BeginQuery, so a split is always possible once a query has
++ * been begun inside a render pass. */
++static HRESULT d3d12_query_heap_init_split(struct d3d12_query_heap *heap)
++{
++    struct d3d12_device *device = heap->device;
++    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
++    D3D12_HEAP_PROPERTIES heap_properties;
++    VkDescriptorPoolCreateInfo pool_info;
++    VkDescriptorSetAllocateInfo set_info;
++    VkDescriptorBufferInfo buffer_desc;
++    VkBufferCreateInfo buffer_info;
++    VkDescriptorPoolSize pool_size;
++    VkWriteDescriptorSet write;
++    uint64_t *mask;
++    VkResult vr;
++    HRESULT hr;
++
++    if (heap->type != D3D12_QUERY_HEAP_TYPE_OCCLUSION || !device->vk_query_sum_pipeline)
++        return E_NOTIMPL;
++
++    if (!(mask = vkd3d_calloc((heap->query_count + 63) / 64, sizeof(*mask))))
++        return E_OUTOFMEMORY;
++
++    buffer_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
++    buffer_info.pNext = NULL;
++    buffer_info.flags = 0;
++    buffer_info.size = VKD3D_QUERY_SPLIT_SCRATCH_SIZE + (VkDeviceSize)heap->query_count * sizeof(uint64_t);
++    buffer_info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT
++            | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
++    if (device->queue_family_count > 1)
++    {
++        buffer_info.sharingMode = VK_SHARING_MODE_CONCURRENT;
++        buffer_info.queueFamilyIndexCount = device->queue_family_count;
++        buffer_info.pQueueFamilyIndices = device->queue_family_indices;
++    }
++    else
++    {
++        buffer_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
++        buffer_info.queueFamilyIndexCount = 0;
++        buffer_info.pQueueFamilyIndices = NULL;
++    }
++    if ((vr = VK_CALL(vkCreateBuffer(device->vk_device, &buffer_info, NULL, &heap->vk_split_buffer))) < 0)
++    {
++        heap->vk_split_buffer = VK_NULL_HANDLE;
++        hr = hresult_from_vk_result(vr);
++        goto fail;
++    }
++
++    memset(&heap_properties, 0, sizeof(heap_properties));
++    heap_properties.Type = D3D12_HEAP_TYPE_DEFAULT;
++    if (FAILED(hr = vkd3d_allocate_buffer_memory(device, heap->vk_split_buffer, &heap_properties,
++            D3D12_HEAP_FLAG_NONE, &heap->vk_split_memory, NULL, NULL)))
++    {
++        heap->vk_split_memory = VK_NULL_HANDLE;
++        goto fail;
++    }
++
++    pool_size.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
++    pool_size.descriptorCount = 1;
++    pool_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
++    pool_info.pNext = NULL;
++    pool_info.flags = 0;
++    pool_info.maxSets = 1;
++    pool_info.poolSizeCount = 1;
++    pool_info.pPoolSizes = &pool_size;
++    if ((vr = VK_CALL(vkCreateDescriptorPool(device->vk_device, &pool_info, NULL,
++            &heap->vk_split_descriptor_pool))) < 0)
++    {
++        heap->vk_split_descriptor_pool = VK_NULL_HANDLE;
++        hr = hresult_from_vk_result(vr);
++        goto fail;
++    }
++
++    set_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
++    set_info.pNext = NULL;
++    set_info.descriptorPool = heap->vk_split_descriptor_pool;
++    set_info.descriptorSetCount = 1;
++    set_info.pSetLayouts = &device->vk_query_sum_set_layout;
++    if ((vr = VK_CALL(vkAllocateDescriptorSets(device->vk_device, &set_info, &heap->vk_split_descriptor_set))) < 0)
++    {
++        heap->vk_split_descriptor_set = VK_NULL_HANDLE;
++        hr = hresult_from_vk_result(vr);
++        goto fail;
++    }
++
++    buffer_desc.buffer = heap->vk_split_buffer;
++    buffer_desc.offset = 0;
++    buffer_desc.range = VKD3D_QUERY_SPLIT_SCRATCH_SIZE;
++    write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
++    write.pNext = NULL;
++    write.dstSet = heap->vk_split_descriptor_set;
++    write.dstBinding = 0;
++    write.dstArrayElement = 0;
++    write.descriptorCount = 1;
++    write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
++    write.pImageInfo = NULL;
++    write.pBufferInfo = &buffer_desc;
++    write.pTexelBufferView = NULL;
++    VK_CALL(vkUpdateDescriptorSets(device->vk_device, 1, &write, 0, NULL));
++
++#if defined(__GNUC__) || defined(__clang__)
++    __atomic_store_n(&heap->split_mask, mask, __ATOMIC_RELEASE);
++#else
++    heap->split_mask = mask;
++#endif
++    return S_OK;
++
++fail:
++    /* the handles made so far stay and go with the heap */
++    vkd3d_free(mask);
++    return hr;
++}
++
++bool d3d12_query_heap_split_ready(struct d3d12_query_heap *heap)
++{
++    int state;
++
++#if defined(__GNUC__) || defined(__clang__)
++    if ((state = __atomic_load_n(&heap->split_state, __ATOMIC_ACQUIRE)))
++        return state > 0;
++#else
++    if ((state = heap->split_state))
++        return state > 0;
++#endif
++
++    vkd3d_mutex_lock(&heap->split_mutex);
++    if (!(state = heap->split_state))
++    {
++        HRESULT hr = d3d12_query_heap_init_split(heap);
++
++        if (FAILED(hr))
++            ERR("Failed to create the split resources of query heap %p, hr %s: its occlusion queries keep "
++                    "ending the render pass.\n", heap, debugstr_hresult(hr));
++        state = SUCCEEDED(hr) ? 1 : -1;
++#if defined(__GNUC__) || defined(__clang__)
++        __atomic_store_n(&heap->split_state, state, __ATOMIC_RELEASE);
++#else
++        heap->split_state = state;
++#endif
++    }
++    vkd3d_mutex_unlock(&heap->split_mutex);
++
++    return state > 0;
++}
++
+ static HRESULT STDMETHODCALLTYPE d3d12_query_heap_GetPrivateData(ID3D12QueryHeap *iface,
+         REFGUID guid, UINT *data_size, void *data)
+ {
+@@ -4626,6 +4780,16 @@
+     object->device = device;
+     memset(object->availability_mask, 0, element_count * sizeof(*object->availability_mask));
+ 
++    /* PS5 port: in-pass occlusion queries (the mutex is made once the heap cannot fail any more) */
++    object->type = desc->Type;
++    object->query_count = desc->Count;
++    object->split_state = 0;
++    object->vk_split_buffer = VK_NULL_HANDLE;
++    object->vk_split_memory = VK_NULL_HANDLE;
++    object->vk_split_descriptor_pool = VK_NULL_HANDLE;
++    object->vk_split_descriptor_set = VK_NULL_HANDLE;
++    object->split_mask = NULL;
++
+     pool_info.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+     pool_info.pNext = NULL;
+     pool_info.flags = 0;
+@@ -4690,6 +4854,8 @@
+         return hresult_from_vk_result(vr);
+     }
+ 
++    vkd3d_mutex_init(&object->split_mutex);
++
+     d3d12_device_add_ref(device);
+ 
+     TRACE("Created query heap %p.\n", object);
+diff -ruN ps4kit-build/src/vkd3d-2.1/libs/vkd3d/state.c ps5-build/vkd3d-2.1/libs/vkd3d/state.c
+--- a/libs/vkd3d/state.c	2026-08-24 13:08:15.000000000 +0300
++++ b/libs/vkd3d/state.c	2026-12-01 23:00:53.667723153 +0300
+@@ -21,6 +21,8 @@
+ #include "vkd3d_private.h"
+ #include "vkd3d_shaders.h"
+ #include "vkd3d_shader_utils.h"
++#include <stdio.h>
++#include <time.h>
+ 
+ /* ID3D12RootSignature */
+ static inline struct d3d12_root_signature *impl_from_ID3D12RootSignature(ID3D12RootSignature *iface)
+@@ -2168,8 +2170,43 @@
+     struct vkd3d_pipeline_key key;
+     VkPipeline vk_pipeline;
+     VkRenderPass vk_render_pass;
++    bool warmed, used;   /* PS5 port: made by vkd3d_gowa_warm_graphics_pipeline; drawn with since */
+ };
+ 
++/* PS5 port (hitches): totals since start (enum vkd3d_gowa_pipe_stat), vkd3d_gowa_get_pipeline_stats. */
++static uint64_t vkd3d_gowa_pipe_totals[VKD3D_GOWA_PIPE_STAT_COUNT];
++
++static uint64_t vkd3d_gowa_now_ns(void)
++{
++    struct timespec ts;
++
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
++}
++
++static void vkd3d_gowa_pipe_add(enum vkd3d_gowa_pipe_stat s, uint64_t v)
++{
++    vkd3d_atomic_add_fetch_u64(&vkd3d_gowa_pipe_totals[s], v);
++}
++
++static void vkd3d_gowa_pipe_max(enum vkd3d_gowa_pipe_stat s, uint64_t v)
++{
++    uint64_t cur = __atomic_load_n(&vkd3d_gowa_pipe_totals[s], __ATOMIC_RELAXED);
++
++    while (v > cur && !__atomic_compare_exchange_n(&vkd3d_gowa_pipe_totals[s], &cur, v, true,
++            __ATOMIC_RELAXED, __ATOMIC_RELAXED))
++        ;
++}
++
++unsigned int vkd3d_gowa_get_pipeline_stats(uint64_t *counters, unsigned int count)
++{
++    unsigned int i;
++
++    for (i = 0; i < count && i < VKD3D_GOWA_PIPE_STAT_COUNT; ++i)
++        counters[i] = __atomic_load_n(&vkd3d_gowa_pipe_totals[i], __ATOMIC_RELAXED);
++    return VKD3D_GOWA_PIPE_STAT_COUNT;
++}
++
+ /* ID3D12PipelineState */
+ static inline struct d3d12_pipeline_state *impl_from_ID3D12PipelineState(ID3D12PipelineState *iface)
+ {
+@@ -3896,7 +3933,7 @@
+ }
+ 
+ static VkPipeline d3d12_pipeline_state_find_compiled_pipeline(const struct d3d12_pipeline_state *state,
+-        const struct vkd3d_pipeline_key *key, VkRenderPass *vk_render_pass)
++        const struct vkd3d_pipeline_key *key, VkRenderPass *vk_render_pass, bool from_draw)
+ {
+     const struct d3d12_graphics_pipeline_state *graphics = &state->u.graphics;
+     struct d3d12_device *device = state->device;
+@@ -3913,6 +3950,11 @@
+         {
+             vk_pipeline = current->vk_pipeline;
+             *vk_render_pass = current->vk_render_pass;
++            if (from_draw && current->warmed && !current->used)   /* PS5 port: a warmed pipeline's first draw */
++            {
++                current->used = true;
++                vkd3d_gowa_pipe_add(VKD3D_GOWA_PIPE_WARM_USED, 1);
++            }
+             break;
+         }
+     }
+@@ -3922,8 +3964,31 @@
+     return vk_pipeline;
+ }
+ 
++/* PS5 port: a warmed pipeline of this state (its key into *key), if it has one. */
++static bool d3d12_pipeline_state_find_warmed_key(const struct d3d12_pipeline_state *state,
++        struct vkd3d_pipeline_key *key)
++{
++    const struct d3d12_graphics_pipeline_state *graphics = &state->u.graphics;
++    struct d3d12_device *device = state->device;
++    struct vkd3d_compiled_pipeline *current;
++    bool found = false;
++
++    vkd3d_mutex_lock(&device->pipeline_cache_mutex);
++    LIST_FOR_EACH_ENTRY(current, &graphics->compiled_pipelines, struct vkd3d_compiled_pipeline, entry)
++    {
++        if (current->warmed)
++        {
++            *key = current->key;
++            found = true;
++            break;
++        }
++    }
++    vkd3d_mutex_unlock(&device->pipeline_cache_mutex);
++    return found;
++}
++
+ static bool d3d12_pipeline_state_put_pipeline_to_cache(struct d3d12_pipeline_state *state,
+-        const struct vkd3d_pipeline_key *key, VkPipeline vk_pipeline, VkRenderPass vk_render_pass)
++        const struct vkd3d_pipeline_key *key, VkPipeline vk_pipeline, VkRenderPass vk_render_pass, bool warmed)
+ {
+     struct d3d12_graphics_pipeline_state *graphics = &state->u.graphics;
+     struct vkd3d_compiled_pipeline *compiled_pipeline, *current;
+@@ -3935,6 +4000,8 @@
+     compiled_pipeline->key = *key;
+     compiled_pipeline->vk_pipeline = vk_pipeline;
+     compiled_pipeline->vk_render_pass = vk_render_pass;
++    compiled_pipeline->warmed = warmed;
++    compiled_pipeline->used = false;
+ 
+     vkd3d_mutex_lock(&device->pipeline_cache_mutex);
+ 
+@@ -3955,10 +4022,50 @@
+     return compiled_pipeline;
+ }
+ 
++static VkPipeline d3d12_pipeline_state_get_or_create_pipeline_ex(struct d3d12_pipeline_state *state,
++        D3D12_PRIMITIVE_TOPOLOGY topology, const uint32_t *strides, VkFormat dsv_format,
++        VkRenderPass *vk_render_pass, bool warm);
++
+ VkPipeline d3d12_pipeline_state_get_or_create_pipeline(struct d3d12_pipeline_state *state,
+         D3D12_PRIMITIVE_TOPOLOGY topology, const uint32_t *strides, VkFormat dsv_format,
+         VkRenderPass *vk_render_pass)
+ {
++    return d3d12_pipeline_state_get_or_create_pipeline_ex(state, topology, strides, dsv_format, vk_render_pass, false);
++}
++
++/* PS5 port (hitches): the draw's pipeline made ahead, on the calling thread. */
++int vkd3d_gowa_warm_graphics_pipeline(ID3D12PipelineState *iface, D3D12_PRIMITIVE_TOPOLOGY topology,
++        const UINT *strides, unsigned int stride_count, DXGI_FORMAT dsv_format)
++{
++    uint32_t s[D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT];
++    struct d3d12_pipeline_state *state;
++    const struct vkd3d_format *format;
++    VkFormat vk_dsv = VK_FORMAT_UNDEFINED;
++    VkRenderPass vk_render_pass;
++    unsigned int i;
++
++    if (!iface || !(state = unsafe_impl_from_ID3D12PipelineState(iface)) || !d3d12_pipeline_state_is_graphics(state))
++        return -1;
++    memset(s, 0, sizeof(s));
++    for (i = 0; strides && i < stride_count && i < ARRAY_SIZE(s); ++i)
++        s[i] = strides[i];
++    if (dsv_format != DXGI_FORMAT_UNKNOWN && (format = vkd3d_get_format(state->device, dsv_format, true)))
++        vk_dsv = format->vk_format;
++    if (!d3d12_pipeline_state_get_or_create_pipeline_ex(state, topology, s, vk_dsv, &vk_render_pass, true))
++    {
++        vkd3d_gowa_pipe_add(VKD3D_GOWA_PIPE_WARM_FAILED, 1);
++        return -1;
++    }
++    return 0;
++}
++
++static VkPipeline d3d12_pipeline_state_get_or_create_pipeline_ex(struct d3d12_pipeline_state *state,
++        D3D12_PRIMITIVE_TOPOLOGY topology, const uint32_t *strides, VkFormat dsv_format,
++        VkRenderPass *vk_render_pass, bool warm)
++{
++    VkPipelineCreationFeedbackCreateInfo feedback_info;   /* PS5 port (hitches) */
++    VkPipelineCreationFeedback feedback;
++    uint64_t t0, dt;
+     VkVertexInputBindingDescription bindings[D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT];
+     const struct vkd3d_vk_device_procs *vk_procs = &state->device->vk_procs;
+     struct d3d12_graphics_pipeline_state *graphics = &state->u.graphics;
+@@ -4037,8 +4144,12 @@
+ 
+     pipeline_key.dsv_format = dsv_format;
+ 
+-    if ((vk_pipeline = d3d12_pipeline_state_find_compiled_pipeline(state, &pipeline_key, vk_render_pass)))
++    if ((vk_pipeline = d3d12_pipeline_state_find_compiled_pipeline(state, &pipeline_key, vk_render_pass, !warm)))
++    {
++        if (warm)
++            vkd3d_gowa_pipe_add(VKD3D_GOWA_PIPE_WARM_FOUND, 1);
+         return vk_pipeline;
++    }
+ 
+     input_desc.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+     input_desc.pNext = NULL;
+@@ -4121,6 +4232,16 @@
+ 
+     *vk_render_pass = pipeline_desc.renderPass;
+ 
++    /* PS5 port (hitches): timed, with the driver's creation feedback (found in vkd3d's pipeline cache or not). */
++    memset(&feedback, 0, sizeof(feedback));
++    feedback_info.sType = VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO;
++    feedback_info.pNext = pipeline_desc.pNext;
++    feedback_info.pPipelineCreationFeedback = &feedback;
++    feedback_info.pipelineStageCreationFeedbackCount = 0;
++    feedback_info.pPipelineStageCreationFeedbacks = NULL;
++    pipeline_desc.pNext = &feedback_info;
++    t0 = vkd3d_gowa_now_ns();
++
+     if ((vr = VK_CALL(vkCreateGraphicsPipelines(device->vk_device, device->vk_pipeline_cache,
+             1, &pipeline_desc, NULL, &vk_pipeline))) < 0)
+     {
+@@ -4128,12 +4249,44 @@
+         return VK_NULL_HANDLE;
+     }
+ 
+-    if (d3d12_pipeline_state_put_pipeline_to_cache(state, &pipeline_key, vk_pipeline, pipeline_desc.renderPass))
++    dt = vkd3d_gowa_now_ns() - t0;
++    {
++        const bool app_hit = (feedback.flags & VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT)
++                && (feedback.flags & VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT);
++
++        vkd3d_gowa_pipe_add(warm ? VKD3D_GOWA_PIPE_WARM_MADE : VKD3D_GOWA_PIPE_DRAW_MADE, 1);
++        vkd3d_gowa_pipe_add(warm ? VKD3D_GOWA_PIPE_WARM_NS : VKD3D_GOWA_PIPE_DRAW_NS, dt);
++        if (app_hit)
++            vkd3d_gowa_pipe_add(warm ? VKD3D_GOWA_PIPE_WARM_APP_HIT : VKD3D_GOWA_PIPE_DRAW_APP_HIT, 1);
++        else if (dt < 1500000)
++            vkd3d_gowa_pipe_add(warm ? VKD3D_GOWA_PIPE_WARM_FAST : VKD3D_GOWA_PIPE_DRAW_FAST, 1);
++        if (!warm)
++        {
++            struct vkd3d_pipeline_key wk;
++
++            vkd3d_gowa_pipe_max(VKD3D_GOWA_PIPE_DRAW_MAX_NS, dt);
++            if (d3d12_pipeline_state_find_warmed_key(state, &wk))
++            {
++                /* Warmed with another key: say how the two differ (the first few). */
++                static unsigned int logs;
++
++                vkd3d_gowa_pipe_add(VKD3D_GOWA_PIPE_DRAW_AFTER_WARM, 1);
++                if (__atomic_add_fetch(&logs, 1, __ATOMIC_RELAXED) <= 16)
++                    fprintf(stderr, "[vk-pipe] a draw made another pipeline for a warmed state (%.2f ms): drawn "
++                            "with topology %u, strides %u %u, dsv format %u; warmed with topology %u, strides %u %u, "
++                            "dsv format %u\n", (double)dt / 1e6, pipeline_key.topology, pipeline_key.strides[0],
++                            pipeline_key.strides[1], pipeline_key.dsv_format, wk.topology, wk.strides[0],
++                            wk.strides[1], wk.dsv_format);
++            }
++        }
++    }
++
++    if (d3d12_pipeline_state_put_pipeline_to_cache(state, &pipeline_key, vk_pipeline, pipeline_desc.renderPass, warm))
+         return vk_pipeline;
+ 
+     /* Other thread compiled the pipeline before us. */
+     VK_CALL(vkDestroyPipeline(device->vk_device, vk_pipeline, NULL));
+-    vk_pipeline = d3d12_pipeline_state_find_compiled_pipeline(state, &pipeline_key, vk_render_pass);
++    vk_pipeline = d3d12_pipeline_state_find_compiled_pipeline(state, &pipeline_key, vk_render_pass, !warm);
+     if (!vk_pipeline)
+         ERR("Could not get the pipeline compiled by other thread from the cache.\n");
+     return vk_pipeline;
+@@ -4343,3 +4496,158 @@
+     vkd3d_uav_clear_state_cleanup(state, device);
+     return hr;
+ }
++
++/* PS5 port, in-pass occlusion queries: when a render pass ends between the draws of an occlusion query begun inside
++ * it, the draws after that are counted in a second Vulkan query, and at its EndQuery this shader adds the two 64-bit
++ * counts (words 0-1 and 2-3, low word first) into words 4-5 of the heap's split scratch. SPIR-V 1.0 of:
++ *
++ *   #version 450
++ *   layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
++ *   layout(set = 0, binding = 0, std430) buffer parts { uint v[8]; };
++ *   void main()
++ *   {
++ *       uint lo = v[0] + v[2];
++ *       uint hi = v[1] + v[3] + (lo < v[0] ? 1u : 0u);
++ *       v[4] = lo;
++ *       v[5] = hi;
++ *   }
++ *
++ * (glslangValidator -V --target-env vulkan1.0, spirv-opt --strip-debug, spirv-val clean.) */
++static const uint32_t vkd3d_query_sum_spv[] =
++{
++    0x07230203, 0x00010000, 0x0008000b, 0x00000030, 0x00000000, 0x00020011,
++    0x00000001, 0x0006000b, 0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e,
++    0x00000000, 0x0003000e, 0x00000000, 0x00000001, 0x0005000f, 0x00000005,
++    0x00000004, 0x6e69616d, 0x00000000, 0x00060010, 0x00000004, 0x00000011,
++    0x00000001, 0x00000001, 0x00000001, 0x00040047, 0x0000000a, 0x00000006,
++    0x00000004, 0x00030047, 0x0000000b, 0x00000003, 0x00050048, 0x0000000b,
++    0x00000000, 0x00000023, 0x00000000, 0x00040047, 0x0000000d, 0x00000021,
++    0x00000000, 0x00040047, 0x0000000d, 0x00000022, 0x00000000, 0x00040047,
++    0x0000002f, 0x0000000b, 0x00000019, 0x00020013, 0x00000002, 0x00030021,
++    0x00000003, 0x00000002, 0x00040015, 0x00000006, 0x00000020, 0x00000000,
++    0x00040020, 0x00000007, 0x00000007, 0x00000006, 0x0004002b, 0x00000006,
++    0x00000009, 0x00000008, 0x0004001c, 0x0000000a, 0x00000006, 0x00000009,
++    0x0003001e, 0x0000000b, 0x0000000a, 0x00040020, 0x0000000c, 0x00000002,
++    0x0000000b, 0x0004003b, 0x0000000c, 0x0000000d, 0x00000002, 0x00040015,
++    0x0000000e, 0x00000020, 0x00000001, 0x0004002b, 0x0000000e, 0x0000000f,
++    0x00000000, 0x00040020, 0x00000010, 0x00000002, 0x00000006, 0x0004002b,
++    0x0000000e, 0x00000013, 0x00000002, 0x0004002b, 0x0000000e, 0x00000018,
++    0x00000001, 0x0004002b, 0x0000000e, 0x0000001b, 0x00000003, 0x00020014,
++    0x00000022, 0x0004002b, 0x00000006, 0x00000024, 0x00000001, 0x0004002b,
++    0x00000006, 0x00000025, 0x00000000, 0x0004002b, 0x0000000e, 0x00000028,
++    0x00000004, 0x0004002b, 0x0000000e, 0x0000002b, 0x00000005, 0x00040017,
++    0x0000002e, 0x00000006, 0x00000003, 0x0006002c, 0x0000002e, 0x0000002f,
++    0x00000024, 0x00000024, 0x00000024, 0x00050036, 0x00000002, 0x00000004,
++    0x00000000, 0x00000003, 0x000200f8, 0x00000005, 0x0004003b, 0x00000007,
++    0x00000008, 0x00000007, 0x0004003b, 0x00000007, 0x00000017, 0x00000007,
++    0x00060041, 0x00000010, 0x00000011, 0x0000000d, 0x0000000f, 0x0000000f,
++    0x0004003d, 0x00000006, 0x00000012, 0x00000011, 0x00060041, 0x00000010,
++    0x00000014, 0x0000000d, 0x0000000f, 0x00000013, 0x0004003d, 0x00000006,
++    0x00000015, 0x00000014, 0x00050080, 0x00000006, 0x00000016, 0x00000012,
++    0x00000015, 0x0003003e, 0x00000008, 0x00000016, 0x00060041, 0x00000010,
++    0x00000019, 0x0000000d, 0x0000000f, 0x00000018, 0x0004003d, 0x00000006,
++    0x0000001a, 0x00000019, 0x00060041, 0x00000010, 0x0000001c, 0x0000000d,
++    0x0000000f, 0x0000001b, 0x0004003d, 0x00000006, 0x0000001d, 0x0000001c,
++    0x00050080, 0x00000006, 0x0000001e, 0x0000001a, 0x0000001d, 0x0004003d,
++    0x00000006, 0x0000001f, 0x00000008, 0x00060041, 0x00000010, 0x00000020,
++    0x0000000d, 0x0000000f, 0x0000000f, 0x0004003d, 0x00000006, 0x00000021,
++    0x00000020, 0x000500b0, 0x00000022, 0x00000023, 0x0000001f, 0x00000021,
++    0x000600a9, 0x00000006, 0x00000026, 0x00000023, 0x00000024, 0x00000025,
++    0x00050080, 0x00000006, 0x00000027, 0x0000001e, 0x00000026, 0x0003003e,
++    0x00000017, 0x00000027, 0x0004003d, 0x00000006, 0x00000029, 0x00000008,
++    0x00060041, 0x00000010, 0x0000002a, 0x0000000d, 0x0000000f, 0x00000028,
++    0x0003003e, 0x0000002a, 0x00000029, 0x0004003d, 0x00000006, 0x0000002c,
++    0x00000017, 0x00060041, 0x00000010, 0x0000002d, 0x0000000d, 0x0000000f,
++    0x0000002b, 0x0003003e, 0x0000002d, 0x0000002c, 0x000100fd, 0x00010038,
++};
++
++void vkd3d_query_sum_state_cleanup(struct d3d12_device *device)
++{
++    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
++
++    VK_CALL(vkDestroyPipeline(device->vk_device, device->vk_query_sum_pipeline, NULL));
++    VK_CALL(vkDestroyPipelineLayout(device->vk_device, device->vk_query_sum_pipeline_layout, NULL));
++    VK_CALL(vkDestroyDescriptorSetLayout(device->vk_device, device->vk_query_sum_set_layout, NULL));
++    device->vk_query_sum_pipeline = VK_NULL_HANDLE;
++    device->vk_query_sum_pipeline_layout = VK_NULL_HANDLE;
++    device->vk_query_sum_set_layout = VK_NULL_HANDLE;
++}
++
++void vkd3d_query_sum_state_init(struct d3d12_device *device)
++{
++    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
++    VkDescriptorSetLayoutCreateInfo set_layout_info;
++    VkPipelineLayoutCreateInfo pipeline_layout_info;
++    VkComputePipelineCreateInfo pipeline_info;
++    VkShaderModuleCreateInfo module_info;
++    VkDescriptorSetLayoutBinding binding;
++    VkPipelineLayout vk_pipeline_layout;
++    VkDescriptorSetLayout vk_set_layout;
++    VkShaderModule vk_module;
++    VkPipeline vk_pipeline;
++    VkResult vr;
++
++    device->vk_query_sum_set_layout = VK_NULL_HANDLE;
++    device->vk_query_sum_pipeline_layout = VK_NULL_HANDLE;
++    device->vk_query_sum_pipeline = VK_NULL_HANDLE;
++
++    binding.binding = 0;
++    binding.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
++    binding.descriptorCount = 1;
++    binding.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
++    binding.pImmutableSamplers = NULL;
++
++    set_layout_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
++    set_layout_info.pNext = NULL;
++    set_layout_info.flags = 0;
++    set_layout_info.bindingCount = 1;
++    set_layout_info.pBindings = &binding;
++    if ((vr = VK_CALL(vkCreateDescriptorSetLayout(device->vk_device, &set_layout_info, NULL, &vk_set_layout))) < 0)
++        goto fail;
++    device->vk_query_sum_set_layout = vk_set_layout;
++
++    pipeline_layout_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
++    pipeline_layout_info.pNext = NULL;
++    pipeline_layout_info.flags = 0;
++    pipeline_layout_info.setLayoutCount = 1;
++    pipeline_layout_info.pSetLayouts = &vk_set_layout;
++    pipeline_layout_info.pushConstantRangeCount = 0;
++    pipeline_layout_info.pPushConstantRanges = NULL;
++    if ((vr = VK_CALL(vkCreatePipelineLayout(device->vk_device, &pipeline_layout_info, NULL,
++            &vk_pipeline_layout))) < 0)
++        goto fail;
++    device->vk_query_sum_pipeline_layout = vk_pipeline_layout;
++
++    module_info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
++    module_info.pNext = NULL;
++    module_info.flags = 0;
++    module_info.codeSize = sizeof(vkd3d_query_sum_spv);
++    module_info.pCode = vkd3d_query_sum_spv;
++    if ((vr = VK_CALL(vkCreateShaderModule(device->vk_device, &module_info, NULL, &vk_module))) < 0)
++        goto fail;
++
++    pipeline_info.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
++    pipeline_info.pNext = NULL;
++    pipeline_info.flags = 0;
++    pipeline_info.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
++    pipeline_info.stage.pNext = NULL;
++    pipeline_info.stage.flags = 0;
++    pipeline_info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
++    pipeline_info.stage.module = vk_module;
++    pipeline_info.stage.pName = "main";
++    pipeline_info.stage.pSpecializationInfo = NULL;
++    pipeline_info.layout = vk_pipeline_layout;
++    pipeline_info.basePipelineHandle = VK_NULL_HANDLE;
++    pipeline_info.basePipelineIndex = -1;
++    vr = VK_CALL(vkCreateComputePipelines(device->vk_device, VK_NULL_HANDLE, 1, &pipeline_info, NULL, &vk_pipeline));
++    VK_CALL(vkDestroyShaderModule(device->vk_device, vk_module, NULL));
++    if (vr < 0)
++        goto fail;
++    device->vk_query_sum_pipeline = vk_pipeline;
++
++    return;
++
++fail:
++    ERR("Failed to create the query sum pipeline, vr %d: occlusion queries keep ending the render pass.\n", vr);
++    vkd3d_query_sum_state_cleanup(device);
++}
+diff -ruN ps4kit-build/src/vkd3d-2.1/libs/vkd3d/vkd3d_private.h ps5-build/vkd3d-2.1/libs/vkd3d/vkd3d_private.h
+--- a/libs/vkd3d/vkd3d_private.h	2026-08-24 13:08:15.000000000 +0300
++++ b/libs/vkd3d/vkd3d_private.h	2026-12-01 16:50:22.700771602 +0300
+@@ -883,6 +883,11 @@
+ HRESULT d3d12_descriptor_heap_create(struct d3d12_device *device,
+         const D3D12_DESCRIPTOR_HEAP_DESC *desc, struct d3d12_descriptor_heap **descriptor_heap);
+ 
++/* PS5 port, in-pass occlusion queries (vkd3d_gowa_set_inpass_queries): the split buffer of an occlusion heap holds
++ * a 32-byte scratch for the query-sum shader, then one uint64_t per query: the count of a query whose draws a
++ * render-pass end split into two Vulkan queries (the two counts added at its EndQuery). */
++#define VKD3D_QUERY_SPLIT_SCRATCH_SIZE 32u
++
+ /* ID3D12QueryHeap */
+ struct d3d12_query_heap
+ {
+@@ -895,12 +900,67 @@
+ 
+     struct vkd3d_private_store private_store;
+ 
++    /* PS5 port: in-pass occlusion queries */
++    D3D12_QUERY_HEAP_TYPE type;
++    unsigned int query_count;
++    struct vkd3d_mutex split_mutex;       /* creates the split resources, once */
++    int split_state;                      /* 0 not made yet, 1 ready, -1 failed (in-pass path not used) */
++    VkBuffer vk_split_buffer;
++    VkDeviceMemory vk_split_memory;
++    VkDescriptorPool vk_split_descriptor_pool;
++    VkDescriptorSet vk_split_descriptor_set;
++    uint64_t *split_mask;                 /* set: the query's current result is in the split buffer, not the pool */
++
+     uint64_t availability_mask[];
+ };
+ 
+ HRESULT d3d12_query_heap_create(struct d3d12_device *device,
+         const D3D12_QUERY_HEAP_DESC *desc, struct d3d12_query_heap **heap);
+ struct d3d12_query_heap *unsafe_impl_from_ID3D12QueryHeap(ID3D12QueryHeap *iface);
++bool d3d12_query_heap_split_ready(struct d3d12_query_heap *heap);
++
++/* PS5 port: the split mask is made once (published after it is zeroed) and its words are read and written by
++ * recording threads (adjacent queries share a word). Without a mask no query of the heap was ever split. */
++static inline uint64_t *d3d12_query_heap_split_mask(const struct d3d12_query_heap *heap)
++{
++#if defined(__GNUC__) || defined(__clang__)
++    return __atomic_load_n(&heap->split_mask, __ATOMIC_ACQUIRE);
++#else
++    return heap->split_mask;
++#endif
++}
++
++static inline bool d3d12_query_heap_is_split(const struct d3d12_query_heap *heap, unsigned int query_index)
++{
++    const uint64_t *mask = d3d12_query_heap_split_mask(heap);
++
++    if (!mask || query_index >= heap->query_count)
++        return false;
++#if defined(__GNUC__) || defined(__clang__)
++    return __atomic_load_n(&mask[query_index / 64], __ATOMIC_RELAXED) & ((uint64_t)1 << (query_index % 64));
++#else
++    return mask[query_index / 64] & ((uint64_t)1 << (query_index % 64));
++#endif
++}
++
++static inline void d3d12_query_heap_set_split(struct d3d12_query_heap *heap, unsigned int query_index, bool split)
++{
++    uint64_t *mask = d3d12_query_heap_split_mask(heap), bit = (uint64_t)1 << (query_index % 64);
++
++    if (!mask || query_index >= heap->query_count)
++        return;
++#if defined(__GNUC__) || defined(__clang__)
++    if (split)
++        __atomic_fetch_or(&mask[query_index / 64], bit, __ATOMIC_RELAXED);
++    else if (__atomic_load_n(&mask[query_index / 64], __ATOMIC_RELAXED) & bit)
++        __atomic_fetch_and(&mask[query_index / 64], ~bit, __ATOMIC_RELAXED);
++#else
++    if (split)
++        mask[query_index / 64] |= bit;
++    else
++        mask[query_index / 64] &= ~bit;
++#endif
++}
+ 
+ /* A Vulkan query has to be issued at least one time before the result is
+  * available. In D3D12 it is legal to get query results for not issued queries.
+@@ -1229,6 +1289,11 @@
+     struct d3d12_device *device;
+ 
+     struct vkd3d_private_store private_store;
++
++    /* PS5 port: the second Vulkan query of a split in-pass occlusion query. Each use is reset, begun, ended and
++     * copied out inside one command buffer, so any slot can be reused by any later list. */
++    VkQueryPool vk_inpass_query_pool;
++    unsigned int inpass_query_next;
+ };
+ 
+ HRESULT d3d12_command_allocator_create(struct d3d12_device *device,
+@@ -1272,6 +1337,15 @@
+     struct vkd3d_push_descriptor push_descriptors[D3D12_MAX_ROOT_COST / 2];
+     uint32_t push_descriptor_dirty_mask;
+     uint32_t push_descriptor_active_mask;
++
++    /* PS5 port: the compute root descriptors pushed with VK_KHR_push_descriptor since the root signature was set;
++     * pushed again after an in-pass query's sum dispatch, whose own descriptor set disturbs them. */
++    struct
++    {
++        VkBufferView vk_buffer_view;
++        VkDescriptorBufferInfo cbv;
++    } pushed_root_descriptors[D3D12_MAX_ROOT_COST / 2];
++    uint32_t pushed_root_descriptor_mask;
+ };
+ 
+ enum vkd3d_pipeline_bind_point
+@@ -1288,6 +1362,38 @@
+     size_t capacity;
+ };
+ 
++/* PS5 port: occlusion queries begun and ended inside the Vulkan render pass (vkd3d_gowa_set_inpass_queries). */
++enum vkd3d_inpass_state
++{
++    VKD3D_INPASS_NONE,      /* no occlusion query open on the in-pass path */
++    VKD3D_INPASS_PENDING,   /* BeginQuery seen, no draw since: nothing recorded yet */
++    VKD3D_INPASS_ACTIVE,    /* begun inside the current render pass instance, right before its first draw */
++    VKD3D_INPASS_CUT,       /* ended where that render pass instance ended (>= 1 draw counted), no draw since */
++    VKD3D_INPASS_CONT,      /* drawn into again after the cut: a second query, begun outside a render pass */
++};
++
++enum vkd3d_inpass_stat
++{
++    VKD3D_INPASS_STAT_INPASS_BEGINS,   /* occlusion BeginQuery on the in-pass path */
++    VKD3D_INPASS_STAT_OLD_BEGINS,      /* occlusion BeginQuery on the old path in a list with in-pass queries on */
++    VKD3D_INPASS_STAT_REUSED,          /* ...of these: the query had been used before in the same recording */
++    VKD3D_INPASS_STAT_CUTS,            /* in-pass queries whose render pass ended after a draw, before EndQuery */
++    VKD3D_INPASS_STAT_SPLITS,          /* ...of these: drawn into after the cut (two Vulkan queries, added) */
++    VKD3D_INPASS_STAT_EMPTY,           /* in-pass queries ended without a draw (count 0) */
++    VKD3D_INPASS_STAT_RESET_RUNS,      /* vkCmdResetQueryPool calls in reset prologues */
++    VKD3D_INPASS_STAT_PROLOGUES,       /* command lists closed with a reset prologue */
++    VKD3D_INPASS_STAT_RENDER_PASSES,   /* render pass instances begun for draws, in every direct list */
++    VKD3D_INPASS_STAT_SPLIT_RESOLVES,  /* query results ResolveQueryData took from the split buffer */
++    VKD3D_INPASS_STAT_COUNT,
++};
++
++struct vkd3d_inpass_touched
++{
++    const struct d3d12_query_heap *heap;
++    uint64_t *bits;
++    size_t word_count;
++};
++
+ /* ID3D12CommandList */
+ struct d3d12_command_list
+ {
+@@ -1323,6 +1429,7 @@
+     bool xfb_enabled;
+     bool has_depth_bounds;
+     bool is_predicated;
++    unsigned int worker_signal_count;   /* PS5 port: the descriptor worker woken every 64th draw/dispatch */
+ 
+     VkFramebuffer current_framebuffer;
+     VkPipeline current_pipeline;
+@@ -1342,6 +1449,24 @@
+     unsigned int descriptor_heap_count;
+ 
+     struct vkd3d_private_store private_store;
++
++    /* PS5 port: in-pass occlusion queries (vkd3d_gowa_set_inpass_queries) */
++    bool inpass_enabled;                        /* latched at Reset */
++    enum vkd3d_inpass_state inpass_state;
++    struct d3d12_query_heap *inpass_heap;
++    unsigned int inpass_index;
++    VkQueryControlFlags inpass_flags;
++    VkQueryPool inpass_cont_pool;
++    unsigned int inpass_cont_index;
++    VkCommandBuffer vk_prologue_buffer;         /* resets of the queries begun in-pass; submitted right before the list */
++    VkQueryPool inpass_reset_pool;              /* the run of resets not yet recorded into the prologue */
++    unsigned int inpass_reset_first;
++    unsigned int inpass_reset_count;
++    struct vkd3d_inpass_touched *inpass_touched;   /* queries this recording has used so far, per heap */
++    size_t inpass_touched_size;
++    size_t inpass_touched_count;
++    uint64_t inpass_stats[VKD3D_INPASS_STAT_COUNT];   /* added to the totals at Close */
++    VkConditionalRenderingBeginInfoEXT predicate_info;   /* while is_predicated */
+ };
+ 
+ HRESULT d3d12_command_list_create(struct d3d12_device *device,
+@@ -1563,6 +1688,11 @@
+ HRESULT vkd3d_uav_clear_state_init(struct vkd3d_uav_clear_state *state, struct d3d12_device *device);
+ void vkd3d_uav_clear_state_cleanup(struct vkd3d_uav_clear_state *state, struct d3d12_device *device);
+ 
++/* PS5 port: the compute pipeline that adds the two counts of a split in-pass occlusion query. Without it (creation
++ * failed) every occlusion query takes the old path. */
++void vkd3d_query_sum_state_init(struct d3d12_device *device);
++void vkd3d_query_sum_state_cleanup(struct d3d12_device *device);
++
+ struct desc_object_cache_head
+ {
+     void *head;
+@@ -1647,6 +1777,11 @@
+     const struct vkd3d_format_compatibility_list *format_compatibility_lists;
+     struct vkd3d_null_resources null_resources;
+     struct vkd3d_uav_clear_state uav_clear_state;
++
++    /* PS5 port: adds the two counts of a split in-pass occlusion query (vkd3d_query_sum_state_init) */
++    VkDescriptorSetLayout vk_query_sum_set_layout;
++    VkPipelineLayout vk_query_sum_pipeline_layout;
++    VkPipeline vk_query_sum_pipeline;
+ };
+ 
+ HRESULT d3d12_device_create(struct vkd3d_instance *instance,

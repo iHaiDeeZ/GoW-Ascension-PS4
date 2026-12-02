@@ -4,3 +4,9 @@
 build/
 __pycache__/
 *.pyc
+# The PS4 build: your disc, its shaders and art, logs, packages.
+/ps4/game/
+/ps4/shaders/
+/ps4/logs/
+/ps4/sce_sys/local/
+/out/
