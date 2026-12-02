@@ -522,7 +522,15 @@ int64_t sys_fs_read(ppu_context* ctx)
      * as a read error on every movie and never decoded a frame -- solid green
      * video. ppu_fs.cpp fs_prefault is the same fix for cellFs. */
     if (size) vm_commit(buf_addr, (uint32_t)size);
+#if defined(__ORBIS__)
+    /* LD_TEX_WATCH (ps4_vm.c): no page of the buffer write-protected while the kernel writes it */
+    extern void ps4_vm_watch_io(uint32_t addr, uint64_t size, int begin);
+    if (size) ps4_vm_watch_io(buf_addr, size, 1);
+#endif
     size_t nread = fread(buf, 1, (size_t)size, f->fp);
+#if defined(__ORBIS__)
+    if (size) ps4_vm_watch_io(buf_addr, size, 0);
+#endif
     /* FS_MARK_WRITTEN (default on): as ppu_fs.cpp fs_mark_written -- a
      * user-mode touch of the pages the kernel just filled, so the renderer's
      * write watch (texture refresh) sees the new bytes. */

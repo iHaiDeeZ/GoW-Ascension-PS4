@@ -595,13 +595,16 @@ _XR_GPR_RE = re.compile(r"ctx->gpr\[(\d+)\]")
 _XR_PURE_CTX_RE = re.compile(r"ctx->gpr\[\d+\]|spu_ls_(?:read|write)128\(ctx,")
 _XR_ASSIGN_RE = re.compile(r"ctx->gpr\[(\d+)\]\s*=(?!=)")
 _XR_IRQ = "ctx->int_enable && (ctx->event_status & ctx->event_mask)"
-_XR_LABEL_RE = re.compile(r"^(loc_[0-9A-Fa-f]+):$")
-_XR_GOTO_RE = re.compile(r"\bgoto (loc_[0-9A-Fa-f]+);")
+# Labels: the lifter's loc_XXXXXXXX, and the loc_XXXXXXXX_fim labels ascension/tools/edge_hooks.py puts after a
+# loop's back edge when its hooks go in BEFORE this pass (the "classic" spelling, spu_regpass.py): the pass must see
+# them as labels and every goto to them as an edge, or the state it assumes there would be wrong.
+_XR_LABEL_RE = re.compile(r"^(loc_[0-9A-Fa-f]+(?:_fim)?):$")
+_XR_GOTO_RE = re.compile(r"\bgoto (loc_[0-9A-Fa-f]+(?:_fim)?);")
 _XR_EXIT_CORE = r"(?:ctx->int_enable = \d; )?(?:ctx->pc = [^;]+; g_spu_trampoline_fn = [^;]+; return;|SPU_RET\(ctx\);|SPU_RET_REG\(ctx, \d+\);)"
 _XR_EXIT_LINE_RE = re.compile(r"^(?:if \((.*?)\) )?\{ (" + _XR_EXIT_CORE + r") \}$")
 _XR_EXIT_BARE_RE = re.compile(r"^(" + _XR_EXIT_CORE + r")$")
 _XR_BACKEDGE_RE = re.compile(r"^(?:if \((.*?)\) )?\{ if \(" + re.escape(_XR_IRQ) + r"\) \{ (" + _XR_EXIT_CORE +
-                          r") \} goto (loc_[0-9A-Fa-f]+); \}$")
+                          r") \} goto (loc_[0-9A-Fa-f]+(?:_fim)?); \}$")
 _XR_CONDRET_RE = re.compile(r"^if \((.*?)\) \{ ([^{}]*\breturn;) \}$")
 _XR_LINKSPLIT_RE = re.compile(r"^(ctx->gpr\[\d+\] = spu_link\(.*?\);) (\{ .* \})$")
 
@@ -623,6 +626,13 @@ def _xr_readset(s):
 
 def _xr_is_pure(s):
     return "ctx" not in _XR_PURE_CTX_RE.sub("", s) and "return" not in s
+
+
+def _xr_cond_pure(m):
+    """an exit's / back edge's own `if (cond)` reads registers only: one that hands ctx out (a hook, a channel
+    op: `if (native(ctx)) { SPU_RET(ctx); }`) must see ctx->gpr stored first, so the line is generic"""
+    c = m.group(1) or ""
+    return "ctx" not in _XR_PURE_CTX_RE.sub("", c)
 
 
 def xregs_registers(body_lines, mode="hya"):
@@ -651,10 +661,10 @@ def xregs_registers(body_lines, mode="hya"):
             st.append(("label", b, frozenset(), frozenset()))
         elif _xr_is_pure(b):
             st.append(("pure", b, frozenset(int(n) for n in _XR_ASSIGN_RE.findall(b)), frozenset(_xr_readset(b))))
-        elif _XR_BACKEDGE_RE.match(b):
+        elif _XR_BACKEDGE_RE.match(b) and _xr_cond_pure(_XR_BACKEDGE_RE.match(b)):
             m = _XR_BACKEDGE_RE.match(b)
             st.append(("backedge", b, frozenset(), frozenset(_xr_readset((m.group(1) or "") + " " + m.group(2)))))
-        elif _XR_EXIT_LINE_RE.match(b):
+        elif _XR_EXIT_LINE_RE.match(b) and _xr_cond_pure(_XR_EXIT_LINE_RE.match(b)):
             m = _XR_EXIT_LINE_RE.match(b)
             st.append(("exit", b, frozenset(), frozenset(_xr_readset((m.group(1) or "") + " " + m.group(2)))))
         elif _XR_EXIT_BARE_RE.match(b):
@@ -670,7 +680,7 @@ def xregs_registers(body_lines, mode="hya"):
     def terminates(i):
         k, b = st[i][0], st[i][1]
         if k == "pure":
-            return re.fullmatch(r"(?:ctx->gpr\[\d+\] = [^;]*; )?goto loc_[0-9A-Fa-f]+;", b) is not None
+            return re.fullmatch(r"(?:ctx->gpr\[\d+\] = [^;]*; )?goto loc_[0-9A-Fa-f]+(?:_fim)?;", b) is not None
         if k in ("backedge", "exit"):
             return not b.startswith("if ")
         return False
@@ -713,6 +723,33 @@ def xregs_registers(body_lines, mode="hya"):
                     if "goto" in bq or not last:
                         break
             eager[i] = frozenset(last)
+    elif mode == "wbl":
+        # write-back, stored at the LAST write before a flush (the PPU's last_write, ps3kit ppu_lifter.py --cg wb):
+        # RW[i] = the registers some path from statement i writes again before it reaches a flush point (a generic
+        # line, an exit, falling off the end; a back edge's interrupt exit flushes only on its own path, so a loop
+        # that runs on keeps them). A write no path rewrites before a flush is stored right there: the store wb
+        # would do at that flush anyway (never more stores on any path, often fewer: the flushes store the
+        # may-dirty set), without the value waiting in a register and without a copy of the store at every exit.
+        RW = [frozenset()] * n
+        changed = True
+        while changed:
+            changed = False
+            for i in range(n - 1, -1, -1):
+                k = st[i][0]
+                if k == "generic":
+                    new = frozenset()
+                else:
+                    out = frozenset().union(*[RW[j] for j in succs(i)]) if succs(i) else frozenset()
+                    new = (st[i][2] | out) if k == "pure" else out
+                if new != RW[i]:
+                    RW[i] = new
+                    changed = True
+        for i in range(n):
+            k, b, w, _ = st[i]
+            if k != "pure" or not w:
+                continue
+            after = frozenset().union(*[RW[j] for j in succs(i)]) if succs(i) else frozenset()
+            eager[i] = frozenset(w - after)
 
     # ---- may-dirty (forward, union) ----
     def dirty_out(i, d):
@@ -1777,9 +1814,9 @@ def main() -> None:
     lifter.pic = args.pic
     lifter.promote = args.promote_regs or os.environ.get("SPU_LIFT_PROMOTE") == "1"
     _xr = args.xregs or os.environ.get("SPU_LIFT_XREGS", "")
-    lifter.xregs = {"1": "hya", "hya": "hya", "hy": "hy", "wb": "wb", "wt": "wt"}.get(_xr) if _xr else None
+    lifter.xregs = {"1": "hya", "hya": "hya", "hy": "hy", "wb": "wb", "wt": "wt", "wbl": "wbl"}.get(_xr) if _xr else None
     if _xr and not lifter.xregs:
-        p.error(f"SPU_LIFT_XREGS={_xr!r}: use 1, hya, hy, wb or wt")
+        p.error(f"SPU_LIFT_XREGS={_xr!r}: use 1, hya, hy, wb, wbl or wt")
     lifter.bi_r0_jump = compute_bi_r0_jumps(insns, bounds)
     if lifter.bi_r0_jump:
         print(f"  {len(lifter.bi_r0_jump)} `bi $r0` computed-jump site(s) "

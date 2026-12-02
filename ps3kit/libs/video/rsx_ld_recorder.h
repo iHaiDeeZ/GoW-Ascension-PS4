@@ -13,7 +13,9 @@
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
+#if !defined(__PROSPERO__)   /* the PS5 SDK's (FreeBSD's) <malloc.h> is an #error: <stdlib.h> has it all */
 #include <malloc.h>
+#endif
 #include <immintrin.h>
 
 /* LD_BAR_LAZY (ascension host/walk, 2026-11-07): rsx_live_draw.c defines LD_BL_HOOKS; a few

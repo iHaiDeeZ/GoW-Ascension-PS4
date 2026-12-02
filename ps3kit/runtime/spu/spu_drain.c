@@ -5,9 +5,20 @@
  * gain real bodies in their own milestones. Keeping them as real out-of-line
  * functions (not macros) means the SPU_DRAIN/SPU_RET call sites are already in
  * place -- later milestones only replace the bodies. */
+/* v00.18 (PS5): this file's per-transfer paths take the thread's hot SPU state through ctx->hot (spu_context.h),
+ * not through an emulated thread-local: every function here that uses those names has the running context. */
+#define SPU_HOT_VIA_CTX 1
 #include "spu_context.h"
 #include "spu_iojrn.h"
 #include <setjmp.h>
+#if defined(__PROSPERO__)
+/* PS5: the console libc's setjmp/longjmp save and restore the signal mask, a system call each (v00.13's profile:
+ * the stub at 0x800001380, called from spu_halt's longjmp). The SPU code never changes the mask: sigsetjmp(env, 0)
+ * and siglongjmp skip it and keep the rest (registers, MXCSR, the x87 control word). */
+#  define jmp_buf sigjmp_buf
+#  define setjmp(e) sigsetjmp((e), 0)
+#  define longjmp(e, v) siglongjmp((e), (v))
+#endif
 
 /* Halt landing pads that the CRT's longjmp leaves without unwinding the host
  * frames in between (spu_channels.c, SPU_HALT_UNWIND). */
@@ -22,15 +33,31 @@ typedef struct spu_irq_frame {
 } spu_irq_frame;
 
 /* Pending cross-function transfer target for this host thread's SPU context. */
-SPU_THREAD_LOCAL void (*g_spu_trampoline_fn)(spu_context*) = 0;
-SPU_THREAD_LOCAL uint32_t g_spu_pch[8];
-SPU_THREAD_LOCAL unsigned g_spu_pch_n;
+/* ... with t_spu_direct, g_spu_drain_anyret and the pc history: one thread-local (spu_context.h, spu_hot_tls). */
+SPU_THREAD_LOCAL spu_hot_tls t_spu_hot = { .direct = { ~0u, 0u } };   /* everything else 0 */
+int g_spu_iojrn_ever;
+/* SPU_IOJRN() (spu_context.h) reads the journal pointer here, out of line, and only once g_spu_iojrn_ever is set. */
+__attribute__((noinline)) const spu_iojrn_ops* spu_iojrn_tls(void) { return t_spu_iojrn; }
+
+/* v00.26: the hot block for the drain path's rings (t_spu_hot.recent / dg_ring): the context's (ctx->hot, set by
+ * spu_run_with_halt on the thread running it) where the hot state goes through the context, else this thread's
+ * own -- out of line there, so that no caller computes the thread-local's address unless a context has none. */
+#if (defined(SPU_LIFTED_TU) || defined(SPU_HOT_VIA_CTX)) && defined(__PROSPERO__)
+static __attribute__((noinline, cold)) spu_hot_tls* spu_hot_self(void) { return &t_spu_hot; }
+static inline __attribute__((always_inline)) spu_hot_tls* spu_hot_rt(spu_context* c)
+{
+    spu_hot_tls* const h = c->hot;
+    return __builtin_expect(h != 0, 1) ? h : spu_hot_self();
+}
+#else
+#  define spu_hot_rt(c) spu_hot_of(c)
+#endif
 
 /* SPU_DIRECT=1 (default off): direct transfers (spu_context.h, SPU_XFER).
  * The innermost drain loop's {host_depth, return pc}; depth ~0 = none may go
  * direct. Set by spu_drain_loop, cleared by spu_run_with_halt for the
  * top-level drain and by spu_fn_dispatch around natives and hooks. */
-SPU_THREAD_LOCAL spu_direct_state t_spu_direct = { ~0u, 0u };
+/* t_spu_direct: t_spu_hot.direct, { ~0u, 0u } at the start. */
 int g_spu_direct = -1;
 int spu_direct_init(void)
 {
@@ -65,13 +92,13 @@ void* volatile    g_pm_flow_ctx = 0;
  * the completion interrupt. Env SPU_JOBDRAIN (default off while validating). */
 extern void spu_halt(spu_context*);
 /* Last 32 drain steps on this host thread (pc), for post-mortems of a run that
- * ended where it should not have (spurs_policy.c, [pm-end]). */
-static _Thread_local uint32_t t_recent[32];
-static _Thread_local uint32_t t_recent_n;
+ * ended where it should not have (spurs_policy.c, [pm-end]). v00.26: t_spu_hot.recent / recent_n, which the
+ * steps write through the context's hot block (this thread's). */
 unsigned spu_recent_pcs(uint32_t* out, unsigned max)
 {
-    unsigned n = t_recent_n < 32 ? t_recent_n : 32, k = n < max ? n : max;
-    for (unsigned i = 0; i < k; i++) out[i] = t_recent[(t_recent_n - k + i) & 31];
+    const spu_hot_tls* const h = &t_spu_hot;   /* a post-mortem: one thread-local look */
+    unsigned n = h->recent_n < 32 ? h->recent_n : 32, k = n < max ? n : max;
+    for (unsigned i = 0; i < k; i++) out[i] = h->recent[(h->recent_n - k + i) & 31];
     return k;
 }
 
@@ -218,7 +245,7 @@ void spu_task_launch_check(spu_context* ctx, void* fn)
         extern void spu_shadow_check(spu_context*, void (*)(spu_context*));
         spu_shadow_check(ctx, (void (*)(spu_context*))fn);
     }
-    t_recent[t_recent_n++ & 31] = (uint32_t)ctx->pc & SPU_LS_MASK;
+    { spu_hot_tls* const h_ = spu_hot_rt(ctx); h_->recent[h_->recent_n++ & 31] = (uint32_t)ctx->pc & SPU_LS_MASK; }
     if (g_spu_stack_reset_count) spu_check_stack_reset(ctx, (void (*)(spu_context*))fn);
     /* A SPURS job returning to LS 0 is finished -- its crt tail-jumps to the
      * resident job manager, and with the job loaded at 0 that lands on its own
@@ -316,7 +343,7 @@ int spu_step_inline(void)
 static inline __attribute__((always_inline)) void spu_step_check(spu_context* ctx, void (*fn)(spu_context*))
 {
     if (s_step_inline <= 0 && !spu_step_inline()) { spu_task_launch_check(ctx, (void*)fn); return; }
-    t_recent[t_recent_n++ & 31] = (uint32_t)ctx->pc & SPU_LS_MASK;
+    { spu_hot_tls* const h_ = spu_hot_rt(ctx); h_->recent[h_->recent_n++ & 31] = (uint32_t)ctx->pc & SPU_LS_MASK; }
     if (g_spu_stack_reset_count) spu_check_stack_reset(ctx, fn);
     if (ctx->steps++ && (ctx->pc & SPU_LS_MASK) == 0 &&
         !ctx->policy_mode && ctx->image_id > 0) {
@@ -572,7 +599,7 @@ void (*spu_take_interrupt(spu_context* ctx,
     ctx->srr0 = ctx->pc;             /* resume point for iret */
     ctx->int_enable = 0;
     /* A recorded or replayed SPU function run (spu_iojrn.h) notes it. */
-    { const spu_iojrn_ops* j = t_spu_iojrn;
+    { const spu_iojrn_ops* j = SPU_IOJRN();
       if (__builtin_expect(j != 0, 0)) j->irq(ctx, ctx->srr0 & SPU_LS_MASK, target & SPU_LS_MASK); }
     { extern void spu_evlog(const spu_context*, const char*, uint32_t, uint32_t);
       spu_evlog(ctx, "INT-take srr0/target", ctx->srr0 & SPU_LS_MASK, target & SPU_LS_MASK); }
@@ -638,12 +665,14 @@ static inline __attribute__((always_inline)) uint32_t spu_depth_max(void)
  * Wws job manager: SPU_SMC_RET_LR in spu_channels.c). */
 /* Per host thread, everything spu_depth_guard keeps: the stack margin
  * (SPU_STACK_RESCUE) and the ring of recent drain sites for the depth
- * report. One block, so a guard finds all of it from one thread pointer. */
+ * report. v00.26: the ring and its count are in the hot block
+ * (t_spu_hot.dg_ring / dg_n, through the context); the stack margin, which
+ * only the Windows build has, stays a thread-local. */
+#ifdef _WIN32
 static SPU_THREAD_LOCAL struct {
     uintptr_t stack_low, stack_thr;
-    uint32_t  n;
-    uint32_t  ring[24];
 } t_dg;
+#endif
 #ifdef _WIN32
 #include <windows.h>
 static int s_stack_rescue = -1;
@@ -699,8 +728,9 @@ static inline __attribute__((always_inline)) void spu_depth_guard_inl(spu_contex
      * a ring names the loop. Per host thread: shared, every drain on six SPU
      * threads wrote the same cache line, and the ring of interleaved threads
      * named no loop anyway. */
-    t_dg.ring[t_dg.n % 24u] = ((uint32_t)ctx->pc & SPU_LS_MASK);
-    t_dg.n++;
+    { spu_hot_tls* const h_ = spu_hot_rt(ctx);
+      h_->dg_ring[h_->dg_n % 24u] = ((uint32_t)ctx->pc & SPU_LS_MASK);
+      h_->dg_n++; }
 
     if (ctx->host_depth < s_max) return;
     spu_depth_guard_trip(ctx);
@@ -715,8 +745,9 @@ void spu_depth_guard(spu_context* ctx)
 static __attribute__((noinline)) void spu_depth_guard_trip(spu_context* ctx)
 {
     enum { RING = 24 };
-    const uint32_t* s_ring = t_dg.ring;
-    const uint32_t s_n = t_dg.n;
+    const spu_hot_tls* const h_ = spu_hot_rt(ctx);
+    const uint32_t* s_ring = h_->dg_ring;
+    const uint32_t s_n = h_->dg_n;
     static int s_reported = 0;
     if (s_reported < 1) {   /* one report: five SPU threads all trip together */
         s_reported++;
@@ -766,15 +797,17 @@ extern spu_drain_fn spu_lookup(uint32_t addr, int image_id);
  * a trampoline of that drain, where a host return just means "the guest goes
  * to pc next" and the interpreter owning it continues there
  * (spu_smc_microstep); a call bracket raises host_depth before it drains. */
-SPU_THREAD_LOCAL int g_spu_drain_anyret;
+/* g_spu_drain_anyret: t_spu_hot.drain_anyret. */
 
 /* SPU_DRAIN_LIVELOCK (default on; =0: off): one line, once a run, when a
  * thread resumes the same (pc, return_pc) at a lifted entry more than a
  * million times in a row within 10 s -- the drain-resume freeze, where a
  * job's continuation runs again and again without reaching its return point
  * (rc4diag-1: module 216, entry 0xDB58, return_pc 0x7930, ~86 M a second).
- * The state is what the guest is spinning on. Only a print: nothing changes. */
-static void spu_drain_livelock_note(spu_context* ctx, uint32_t return_pc, uint32_t pc)
+ * The state is what the guest is spinning on. Only a print: nothing changes.
+ * Out of line (v00.26): inlined, its thread-locals' addresses were computed
+ * on every spu_drain_loop entry. */
+static __attribute__((noinline, cold)) void spu_drain_livelock_note(spu_context* ctx, uint32_t return_pc, uint32_t pc)
 {
     static SPU_THREAD_LOCAL uint32_t t_pc = ~0u, t_ret = ~0u, t_n;
     static SPU_THREAD_LOCAL unsigned long long t_ms;
@@ -832,7 +865,7 @@ static void spu_drain_loop(spu_context* ctx, uint32_t return_pc, int anyret)
             { extern volatile int g_yz_lockstep_on;   /* -1 (undecided) takes the call */
               if (g_yz_lockstep_on) yz_lockstep_tick(ctx); }
             spu_step_check(ctx, fn);
-            { const spu_iojrn_ops* j = t_spu_iojrn;   /* spu_iojrn.h: a traced run */
+            { const spu_iojrn_ops* j = SPU_IOJRN();   /* spu_iojrn.h: a traced run */
               if (__builtin_expect(j != 0, 0) && j->step) j->step(ctx, fn);
               if (dir_steps) {
                   /* SPU_DIRECT: the transfers made while this step runs may skip

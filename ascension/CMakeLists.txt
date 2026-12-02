@@ -33,6 +33,17 @@ if(GOWA_PS4)
     include("${PS4_KIT_ROOT}/ps4-kit.cmake")
 endif()
 
+# The PS5 title (GOWA_PS5, configured with the God of War project's ps5/cmake/ps5-toolchain.cmake; its
+# scripts/ps5/build-gowa-ps5.sh): the same shell and console backends as the PS4's, on the PS5 platform layer
+# and RADV (ps5/cmake/ps5.cmake). GOWA_PS5_CMAKE: that ps5.cmake.
+option(GOWA_PS5 "Build the PS5 title (the God of War project's ps5/)" OFF)
+if(GOWA_PS5)
+    if(NOT DEFINED GOWA_PS5_CMAKE)
+        message(FATAL_ERROR "GOWA_PS5: pass -DGOWA_PS5_CMAKE=<the PS5 kit's ps5.cmake> (the PS5 kit is not part of this repository)")
+    endif()
+    include("${GOWA_PS5_CMAKE}")
+endif()
+
 # ---------------------------------------------------------------------------
 # The two directories this project is built from
 # ---------------------------------------------------------------------------
@@ -77,7 +88,39 @@ option(ASCENSION_PPU_LEAN_STORES "Lifted PPU code from src/recomp-lean (ppu_lift
 if(ASCENSION_PPU_LEAN_STORES)
     set(RECOMP_DIR "${CMAKE_CURRENT_SOURCE_DIR}/src/recomp-lean")
 endif()
+# ASCENSION_PPU_WB (with ASCENSION_PPU_LEAN_STORES): the write-back lift made by scripts/relift-ppu-wb.sh
+# (ppu_lifter.py --cache-regs --cg wb --lean-stores after the hooks, ppu_regpass.py): the registers a lifted function
+# uses reach ctx only where ctx is handed out (calls, HLE, syscalls, hooks) and at its returns. Same results.
+option(ASCENSION_PPU_WB "Lifted PPU code from src/recomp-wb (relift-ppu-wb.sh; needs ASCENSION_PPU_LEAN_STORES)" OFF)
+if(ASCENSION_PPU_WB)
+    if(NOT ASCENSION_PPU_LEAN_STORES)
+        message(FATAL_ERROR "ASCENSION_PPU_WB needs ASCENSION_PPU_LEAN_STORES=ON (the lean runtime words)")
+    endif()
+    set(RECOMP_DIR "${CMAKE_CURRENT_SOURCE_DIR}/src/recomp-wb")
+endif()
 get_filename_component(RECOMP_DIR "${RECOMP_DIR}" ABSOLUTE)
+
+# The PS5 build has emulated TLS only (-femulated-tls): every thread-local a function touches is a call to
+# __emutls_get_address (pthread_getspecific). Two switches take the hot ones off the PPU's path:
+#   ASCENSION_PPU_TRAMP_CTX     the lifted code's pending tail call (g_trampoline_fn, read after every guest
+#                               call) in the guest thread's ppu_context (ctx->tramp_fn). Needs a lift patched by
+#                               tools/tramp_ctx_patch.py (the link fails on one that is not: the thread-local is
+#                               then left undefined).
+#   ASCENSION_PPU_DISPATCH_TLS1 ps3_indirect_call's four thread-locals in one block (runtime/ppu/ppu_loader.cpp).
+# Same results either way. ON by default for the PS5 title; elsewhere OFF.
+if(GOWA_PS5)
+    set(_ppu_tls_default ON)
+else()
+    set(_ppu_tls_default OFF)
+endif()
+option(ASCENSION_PPU_TRAMP_CTX "Lifted PPU code: pending tail calls in ctx (tools/tramp_ctx_patch.py)" ${_ppu_tls_default})
+option(ASCENSION_PPU_DISPATCH_TLS1 "ps3_indirect_call's thread-locals in one block" ${_ppu_tls_default})
+if(ASCENSION_PPU_TRAMP_CTX)
+    add_compile_definitions(PPU_TRAMP_CTX=1)
+endif()
+if(ASCENSION_PPU_DISPATCH_TLS1)
+    add_compile_definitions(PPU_DISPATCH_TLS1=1)
+endif()
 
 message(STATUS "ps3recomp SDK:   ${PS3RECOMP_DIR}")
 message(STATUS "Lifted output:   ${RECOMP_DIR}")
@@ -119,9 +162,35 @@ message(STATUS "Lifted sources:  ${RECOMP_SOURCE_COUNT} file(s)")
 # first). ASCENSION_PGO=USE: optimise with ASCENSION_PGO_PROFILE, the
 # llvm-profdata merge of those runs. Set before the runtime is added so the
 # runtime, the lifted PPU and SPU code and the host all get it.
-set(ASCENSION_PGO "" CACHE STRING "Profile-guided optimisation: empty, GEN or USE")
+set(ASCENSION_PGO "" CACHE STRING "Profile-guided optimisation: empty, GEN or USE (PS5 also CSGEN)")
 set(ASCENSION_PGO_PROFILE "" CACHE FILEPATH "Merged .profdata for ASCENSION_PGO=USE")
-if(CMAKE_C_COMPILER_ID MATCHES "Clang" AND ASCENSION_PGO STREQUAL "GEN")
+# The PS5 title (GOWA_PS5): IR-level instrumentation (-fprofile-generate: counters on the spanning tree's edges,
+# indirect-call targets and memcpy sizes; less slow-down than the front end's) and the title's own profile runtime
+# (ps5.cmake: ps5/pgo/, the SDK has no compiler-rt profile library), written to /data/GOWA/pgo by the lab's
+# "pgo dump" and every GOWA_PGO_AUTO seconds. USE is -fprofile-use (it reads either kind of profile).
+if(GOWA_PS5 AND ASCENSION_PGO STREQUAL "GEN")
+    add_compile_options(-fprofile-generate)
+    add_compile_definitions(GOWA_PS5_PGO_GEN=1)
+    message(STATUS "PGO: instrumented PS5 build (ps5/pgo runtime)")
+elseif(GOWA_PS5 AND ASCENSION_PGO STREQUAL "CSGEN")
+    # Context-sensitive PGO's second training build (optional): optimised with ASCENSION_PGO_PROFILE, then
+    # instrumented again after inlining; its .profraw files merge with that profile into the final one.
+    if(NOT EXISTS "${ASCENSION_PGO_PROFILE}")
+        message(FATAL_ERROR "ASCENSION_PGO=CSGEN needs ASCENSION_PGO_PROFILE (the first merged .profdata)")
+    endif()
+    add_compile_options("-fprofile-use=${ASCENSION_PGO_PROFILE}" -fcs-profile-generate -Wno-backend-plugin
+                        -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date -Wno-profile-instr-missing)
+    add_compile_definitions(GOWA_PS5_PGO_GEN=1)
+    message(STATUS "PGO: context-sensitive instrumented PS5 build on ${ASCENSION_PGO_PROFILE}")
+elseif(GOWA_PS5 AND ASCENSION_PGO STREQUAL "USE")
+    if(NOT EXISTS "${ASCENSION_PGO_PROFILE}")
+        message(FATAL_ERROR "ASCENSION_PGO=USE needs ASCENSION_PGO_PROFILE (a merged .profdata)")
+    endif()
+    # -Wno-backend-plugin: IR PGO's word for a function whose shape changed since the profile
+    add_compile_options("-fprofile-use=${ASCENSION_PGO_PROFILE}" -Wno-backend-plugin
+                        -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date -Wno-profile-instr-missing)
+    message(STATUS "PGO: optimising the PS5 build with ${ASCENSION_PGO_PROFILE}")
+elseif(CMAKE_C_COMPILER_ID MATCHES "Clang" AND ASCENSION_PGO STREQUAL "GEN")
     add_compile_options(-fprofile-instr-generate)
     add_compile_definitions(PS3_PGO_GEN=1)
     get_filename_component(_llvm_bin "${CMAKE_C_COMPILER}" DIRECTORY)
@@ -198,6 +267,28 @@ set(PS3RECOMP_SCAFFOLD
 set(SPU_DIR "${CMAKE_CURRENT_SOURCE_DIR}/src/spu" CACHE PATH
     "Directory holding the lifted SPU images (<SPU_DIR>/<image>/spu_recomp.c)")
 option(PORT_ENABLE_SPU "Compile and register the title's lifted SPU images" ON)
+# ASCENSION_SPU_WB: the write-back SPU lift made by scripts/relift-spu-wb.sh into src/spu-wb (plain lift -> hooks ->
+# ps3kit/tools/spu_regpass.py --mode wbl): a lifted function's registers reach ctx->gpr only where ctx is handed out
+# (calls, channel ops, hooks), at its exits and at the interrupt exit of its back edges. Same results as src/spu.
+# The tree is checked here (spu_regpass.py --check): a hook added after its register pass is a configure error.
+option(ASCENSION_SPU_WB "Lifted SPU code from src/spu-wb (scripts/relift-spu-wb.sh)" OFF)
+set(_edge_hle_merged "edge_hle_merged.c")
+if(ASCENSION_SPU_WB AND PORT_ENABLE_SPU)
+    set(SPU_DIR "${CMAKE_CURRENT_SOURCE_DIR}/src/spu-wb")
+    set(_edge_hle_merged "edge_hle_merged_wb.c")
+    if(NOT EXISTS "${SPU_DIR}/jobmod_7868e9b847d1_e6D98/spu_recomp.c")
+        message(FATAL_ERROR "ASCENSION_SPU_WB: no lift in ${SPU_DIR} (run scripts/relift-spu-wb.sh)")
+    endif()
+    find_package(Python3 COMPONENTS Interpreter REQUIRED)
+    execute_process(
+        COMMAND "${Python3_EXECUTABLE}" "${PS3RECOMP_DIR}/tools/spu_regpass.py" --check "${SPU_DIR}"
+        RESULT_VARIABLE _spuwb_rc OUTPUT_VARIABLE _spuwb_out ERROR_VARIABLE _spuwb_out
+        OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_STRIP_TRAILING_WHITESPACE)
+    if(NOT _spuwb_rc EQUAL 0)
+        message(FATAL_ERROR "ASCENSION_SPU_WB: ${SPU_DIR} fails spu_regpass.py --check (relift it):\n${_spuwb_out}")
+    endif()
+    message(STATUS "Lifted SPU (wb): ${_spuwb_out}")
+endif()
 
 set(SPU_SOURCES "")
 if(PORT_ENABLE_SPU)
@@ -215,7 +306,37 @@ if(PORT_ENABLE_SPU)
         # Native replacements of lifted SPU functions and their recorder
         # (host/spu/spu_fnrec.h, tools/spu_wrap.py): built like lifted code.
         file(GLOB SPU_HOST_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/host/spu/*.c")
+        # one EDGE_HLE merged copy: edge_hle_merged.c from src/spu, edge_hle_merged_wb.c from src/spu-wb
+        list(FILTER SPU_HOST_SOURCES EXCLUDE REGEX "/edge_hle_merged(_wb)?\\.c$")
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/host/spu/edge_hle.c")
+            list(APPEND SPU_HOST_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/host/spu/${_edge_hle_merged}")
+        endif()
         list(APPEND SPU_SOURCES ${SPU_HOST_SOURCES})
+        # EDGE_HLE (host/spu/edge_hle.h): host/spu/edge_hle_merged.c is a copy of module 218's lift, hooks included,
+        # made by tools/edge_hle_gen.py. Made again here at every configure, so a lift changed since (relifted, or
+        # tools/edge_hooks.py apply) never builds with a merged copy of the old one; the file is only written when
+        # it changes. When it cannot be made, edge_hle.c is built with EDGE_HLE_STALE and EDGE_HLE stays off.
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/host/spu/edge_hle.c" AND
+           EXISTS "${SPU_DIR}/jobmod_7868e9b847d1_e6D98/spu_recomp.c")
+            find_package(Python3 COMPONENTS Interpreter QUIET)
+            set(_ehg_rc 1)
+            set(_ehg_out "no python3")
+            if(Python3_Interpreter_FOUND)
+                execute_process(
+                    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/edge_hle_gen.py" "${SPU_DIR}"
+                            -o "host/spu/${_edge_hle_merged}"
+                    RESULT_VARIABLE _ehg_rc OUTPUT_VARIABLE _ehg_out ERROR_VARIABLE _ehg_out
+                    OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_STRIP_TRAILING_WHITESPACE)
+            endif()
+            if(_ehg_rc EQUAL 0)
+                message(STATUS "EDGE_HLE:        ${_ehg_out}")
+            else()
+                message(WARNING "EDGE_HLE: host/spu/edge_hle_merged.c could not be made from this lift (${_ehg_out}); "
+                                "built with EDGE_HLE_STALE: EDGE_HLE stays off")
+                set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/host/spu/edge_hle.c"
+                             APPEND PROPERTY COMPILE_DEFINITIONS EDGE_HLE_STALE=1)
+            endif()
+        endif()
         # Extra native SPU sources for a private build (;-separated full paths).
         set(ASCENSION_EXTRA_SPU_SOURCES "" CACHE STRING "Extra native SPU sources (;-separated)")
         list(APPEND SPU_SOURCES ${ASCENSION_EXTRA_SPU_SOURCES})
@@ -279,7 +400,8 @@ if(SPU_SOURCES)
     # SPU_LS_NO_HOOKS: no LS diagnostics in lifted code (SPU_LS_WATCH,
     # SPU_SMC_WATCH, SPU_LS_LOWREAD stop working there; spu_context.h).
     option(ASCENSION_SPU_LS_HOOKS "Keep the LS diagnostic hooks in lifted SPU code" OFF)
-    set(SPU_DEFS "SPU_USE_DISPATCH_MT;SPU_ASSUME_SPU_FP")
+    # SPU_LIFTED_TU: lifted code takes the thread's hot SPU state through ctx->hot (spu_context.h; v00.17)
+    set(SPU_DEFS "SPU_USE_DISPATCH_MT;SPU_ASSUME_SPU_FP;SPU_LIFTED_TU")
     if(ASCENSION_SPU_XFLOAT_APPROX)
         string(APPEND SPU_DEFS ";SPU_XFLOAT_APPROX")
     else()
@@ -369,6 +491,13 @@ if(SPU_SOURCES)
             set_source_files_properties(${SPU_SOURCES} PROPERTIES COMPILE_OPTIONS "-O2;-msse4.1${SPU_FMA_FLAG};${SPU_ROUNDING_MATH};${SPU_NOWARN}${SPU_CG2_FLAGS}")
         else()
             set_source_files_properties(${SPU_SOURCES} PROPERTIES COMPILE_OPTIONS "-O2;${SPU_ROUNDING_MATH};${SPU_NOWARN}")
+        endif()
+        # Line tables for the lifted SPU code (v00.22): no code changes, the linked ELF (not the shipped eboot's
+        # loaded image) gets the lines, so a profile's addresses name lines of spu_recomp.c, which name the SPU
+        # code's labels (scripts/ps5/profile-lines.py)
+        option(ASCENSION_SPU_LINE_TABLES "Line tables (-gline-tables-only) for the lifted SPU code" OFF)
+        if(ASCENSION_SPU_LINE_TABLES)
+            set_property(SOURCE ${SPU_SOURCES} APPEND PROPERTY COMPILE_OPTIONS -gline-tables-only)
         endif()
     endif()
     # ASCENSION_SPU_NO_TLSGUARD (my-changes/spu-cg2/README.md, T1): clang-cl
@@ -518,6 +647,16 @@ set(PPU_OLD_MEM "")
 if(NOT ASCENSION_PPU_FAST_MEM)
     set(PPU_OLD_MEM ";-DPPU_VM_INL_CHECKS;-DPPU_MEM_INL_HINT;-DPPU_TLS_GUARDS")
 endif()
+# ASCENSION_PPU_VM_FAST (x86-64, with ASCENSION_PPU_LEAN_STORES): the lifted code's inline guest accesses from
+# ps3kit/runtime/ppu/ppu_vm_fast.h -- one MOVBE per access, only the checks whose out-of-line path differs.
+# Same values and the same out-of-line conditions; needs the runtime's vm_inl_refresh with the SPU_WTRACE fold.
+option(ASCENSION_PPU_VM_FAST "Lifted PPU code with ppu_vm_fast.h's guest accesses (needs ASCENSION_PPU_LEAN_STORES)" OFF)
+if(ASCENSION_PPU_VM_FAST)
+    if(NOT ASCENSION_PPU_LEAN_STORES OR NOT ASCENSION_PPU_FAST_MEM)
+        message(FATAL_ERROR "ASCENSION_PPU_VM_FAST needs ASCENSION_PPU_LEAN_STORES=ON and ASCENSION_PPU_FAST_MEM=ON")
+    endif()
+    string(APPEND PPU_OLD_MEM ";-DPPU_VM_FAST=1")
+endif()
 # The register-cached lift needs clang's loop peeling off: with the PGO
 # profile, clang 19's LoopUnrollPass never finishes peeling some of its loops
 # (func_00461AF0: >15 min, 2.6 GB, 1 s without -fprofile-instr-use or with this).
@@ -568,6 +707,12 @@ if(GOWA_PS4)
         ps4_kit_link_vkd3d(${PROJECT_NAME})
     endif()
     ps4_kit_app(${PROJECT_NAME})
+endif()
+
+# PS5: the same shell; ps5.cmake's PS5 runtime, D3D12 layer and link (the system libraries come with it)
+if(GOWA_PS5)
+    target_sources(${PROJECT_NAME} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/ps4/gowa_ps4.cpp")
+    gowa_ps5_title(${PROJECT_NAME})
 endif()
 
 # ---------------------------------------------------------------------------

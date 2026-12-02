@@ -73,6 +73,8 @@ static void sys_time_get_system_time(ppu_context* ctx)
     if (!s_freq.QuadPart) { QueryPerformanceFrequency(&s_freq); QueryPerformanceCounter(&s_base); }
     LARGE_INTEGER now; QueryPerformanceCounter(&now);
     ctx->gpr[3] = (uint64_t)((now.QuadPart - s_base.QuadPart) * 1000000ull / (uint64_t)s_freq.QuadPart);
+#elif defined(__PROSPERO__)
+    ctx->gpr[3] = (uint64_t)(ps3__mono_ns() / 1000ull);   /* the TSC (win32_compat.h ps3__mono_ns): clock_gettime is a 0.9 us system call on the PS5 */
 #else
     struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
     ctx->gpr[3] = (uint64_t)ts.tv_sec * 1000000ull + (uint64_t)ts.tv_nsec / 1000ull;

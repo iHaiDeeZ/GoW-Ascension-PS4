@@ -526,7 +526,16 @@ s32 cellFsRead(CellFsFd fd, void* buf, u64 nbytes, u64* nread)
          * which made this look handled -- but the file contents were being read
          * to a raw guest address interpreted as a host one, so nothing the
          * title loaded ever landed in guest memory. */
+#if defined(__ORBIS__)
+        { /* LD_TEX_WATCH (ps4_vm.c): no page of the buffer write-protected while the kernel writes it */
+          extern void ps4_vm_watch_io(uint32_t addr, uint64_t size, int begin);
+          const uint32_t ga = (uint32_t)(uintptr_t)buf;
+          ps4_vm_watch_io(ga, nbytes, 1);
+          bytes_read = (u64)fread(gptr(buf), 1, (size_t)nbytes, s_files[fd].host_fp);
+          ps4_vm_watch_io(ga, nbytes, 0); }
+#else
         bytes_read = (u64)fread(gptr(buf), 1, (size_t)nbytes, s_files[fd].host_fp);
+#endif
     }
 
     { static int _n = 0;

@@ -26,6 +26,21 @@ uint32_t ps4_vm_fault_commits(void);
 /* Faults on a granule another thread backed meanwhile, run again (the first-touch race). */
 uint32_t ps4_vm_fault_retries(void);
 
+/* LD_TEX_WATCH (rsx_live_draw.c): a write watch over guest pages (16 KiB), for the texture checks.
+ * ps4_vm_watch_sync: write-protects the backed pages of [addr, addr+size) ("arms" them) and returns the newest
+ * write generation among them: a page written since it was last armed gets a new generation, so a range whose
+ * pages are all at or below the generation a caller saw at its last sync has not been written since. ~0u: some
+ * page cannot be watched (not backed, guest-protected, a kernel read into it in flight): treat as written.
+ * ps4_vm_watch_now: the current generation (what a caller keeps right after its sync).
+ * ps4_vm_watch_io: around a read the kernel does into guest memory (fread/read: the kernel cannot write a
+ * protected page, the read would fail): begin = 1 unprotects the range and keeps it unarmed, begin = 0 marks it
+ * written and lets it be armed again. */
+uint32_t ps4_vm_watch_sync(uint32_t addr, uint32_t size);
+uint32_t ps4_vm_watch_now(void);
+void ps4_vm_watch_io(uint32_t addr, uint64_t size, int begin);
+/* faults taken, ranges armed, pages armed, pages found written, syncs refused (~0u) since the last call */
+void ps4_vm_watch_stats(uint32_t out[5]);
+
 #ifdef __cplusplus
 }
 #endif

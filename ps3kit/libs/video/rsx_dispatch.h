@@ -194,6 +194,25 @@ int rsx_dispatch_w2_const_run(rsx_dispatch* rsx, u32 method, u32 count, const u3
 int rsx_dispatch_w2_prog_run(rsx_dispatch* rsx, u32 type, u32 method, u32 count, const u32* args);
 /* WALK2 cut 3b (W2_LEAN): rsx_dispatch_method with the rare work out of line (same effects). */
 void rsx_dispatch_method_w2(rsx_dispatch* rsx, u32 method, u32 arg);
+/* W2_RUN (rsx_live_draw.c rsx_live_draw_method_run): rsx_dispatch_method_w2 inline for a word it only stores --
+ * in range, the kind table in use (rsx_dispatch_table 1) saying PLAIN: seen[] + 1, the LD_PSO_SAME note when the
+ * value changes (rsx_dispatch_w2_changed, out of line as in rsx_dispatch_method_w2), regs[] = arg -- the same
+ * statements in the same order as rsx_dispatch_method_w2 runs for that word (its table and kind tests come after
+ * the store there; nothing between changes them). Any other word goes to rsx_dispatch_method_w2 itself.
+ * rsx_dsp_kind_p: the table rsx_dispatch_method_w2 reads (rsx_dispatch.c; 0 = PLAIN). */
+extern const u8* rsx_dsp_kind_p;
+void rsx_dispatch_w2_changed(rsx_dispatch* rsx, u32 idx, u32 arg);
+static inline void rsx_dispatch_method_w2_inl(rsx_dispatch* rsx, u32 method, u32 arg)
+{
+    const u32 idx = (method & 0xFFFFCu) >> 2;
+    if (__builtin_expect(idx < RSX_DSP_NUM_REGS && rsx_dispatch_table == 1 && rsx_dsp_kind_p[idx] == 0, 1)) {
+        rsx->seen[idx]++;
+        if (__builtin_expect(rsx_dsp_pso_epoch_on, 0) && rsx->regs[idx] != arg) rsx_dispatch_w2_changed(rsx, idx, arg);
+        rsx->regs[idx] = arg;
+        return;
+    }
+    rsx_dispatch_method_w2(rsx, method, arg);
+}
 
 
 /* ---- decoded state getters -------------------------------------------- */

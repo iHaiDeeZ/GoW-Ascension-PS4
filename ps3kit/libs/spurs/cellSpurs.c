@@ -673,16 +673,18 @@ static u32 wkl_maxcont_override(u32 wid)
     }
     return wid < 32 ? s_over[wid] : 0;
 }
-/* EDGE6 (ascension host/spu/wip/edge6/edge6.c): EDGE geometry (wids 15-17)
+/* EDGE6 (ascension host/spu/edge6.c): EDGE geometry (wids 15-17)
  * also on SPUs 4 and 5, which the title leaves it off (priority 0). Nothing
- * changes until edge6.c has made the EDGE per-SPU output records 4 and 5
- * valid and set g_edge6_ready; g_edge6_on is the EDGE6_AB window
- * (rsx_live_draw.c, 1 when there is no A/B). */
+ * changes for workload w until edge6.c has made the EDGE per-SPU output
+ * records 4 and 5 of the output buffer info its jobs use and set bit w of
+ * g_edge6_ready; g_edge6_on is the EDGE6_AB window (rsx_live_draw.c, 1 when
+ * there is no A/B). */
 volatile int g_edge6_ready, g_edge6_prio = 8, g_edge6_maxcont, g_edge6_mask = 0x30;
 extern volatile int g_edge6_on;
+#define EDGE6_READY(wid) ((wid) >= 15 && (wid) <= 17 && ((g_edge6_ready >> (wid)) & 1) && g_edge6_on)
 static u32 wkl_maxcont(u32 ea, u32 wid)
 {
-    if (g_edge6_ready && g_edge6_maxcont && wid >= 15 && wid <= 17 && g_edge6_on)
+    if (g_edge6_maxcont && EDGE6_READY(wid))
         return (u32)g_edge6_maxcont;
     const u32 over = wkl_maxcont_override(wid);
     if (over) return over;
@@ -747,7 +749,7 @@ static volatile int g_gb_sched_mode; static inline int gb_sched_now(void);
 static u32 wkl_prio(u32 ea, u32 wid, u32 sn)
 {
     const u32 p = vm_read8(ea + wkl_info_off(wid) + 0x18 + sn);
-    if (!p && g_edge6_ready && wid >= 15 && wid <= 17 && sn < 8 && ((g_edge6_mask >> sn) & 1) && g_edge6_on)
+    if (!p && sn < 8 && ((g_edge6_mask >> sn) & 1) && EDGE6_READY(wid))
         return (u32)g_edge6_prio;
     spurs_prio_env();
     const u32 o = wid < 32 ? s_prio_over[wid] : 0;

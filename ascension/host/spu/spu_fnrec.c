@@ -792,6 +792,7 @@ static void fnr_record(spu_fn_desc* d, spu_context* ctx)
         const spu_iojrn_ops* prev_ops = t_spu_iojrn;
         t_jrn[t_njrn++] = j;
         t_spu_dec_hook = fnr_dec_hook;
+        g_spu_iojrn_ever = 1;   /* spu_context.h: from now on the readers look at the thread-local */
         t_spu_iojrn = &s_rec_ops;
         j->tsc0 = __rdtsc();
         if (trace) {
@@ -823,6 +824,7 @@ static void fnr_record(spu_fn_desc* d, spu_context* ctx)
     memcpy(in, ctx, sizeof *ctx);
     uint32_t (*prev_hook)(spu_context*, uint32_t) = t_spu_dec_hook;
     t_logs[t_nlogs++] = lg;
+    g_spu_iojrn_ever = 1;   /* spu_context.h: t_spu_dec_hook is read only once this is set (v00.26) */
     t_spu_dec_hook = fnr_dec_hook;
     fn_lifted(d, ctx);
     t_nlogs--;
@@ -1008,6 +1010,9 @@ static void fnr_fixup(spu_context* c, uint64_t rec_addr)
     c->ch_wait_cv = NULL;
     c->ch_wait_lock = NULL;
     c->irq_frame = NULL;
+    c->mfc_engine = NULL;       /* the recording's MFC engine cache (spu_channels.c mfc_for, v00.26) */
+    c->mfc_engine_ctx = NULL;
+    c->rc_span_ctx = NULL;      /* and its streamed-code span (spu_channels.c spu_rc_outside): recomputed */
 }
 
 /* First difference between two contexts in what a function can change:
@@ -1282,6 +1287,7 @@ static int fnr_run_one(fnr_job* j, spu_context* c)
 {
     if (j->rep) {
         j->rep->i = 0; j->rep->bad = 0; j->rep->msg[0] = 0;
+        g_spu_iojrn_ever = 1;   /* spu_context.h: from now on the readers look at the thread-local */
         t_rep = j->rep; t_spu_iojrn = j->tr ? &s_rep_ops : &s_rep_ops_nostep;
         if (g_spu_iojrn_rt) g_spu_iojrn_rt->tag_completed_set(c, j->tagc);
     }
@@ -1341,6 +1347,7 @@ static DWORD WINAPI fnr_run_thread(LPVOID p)
     fnr_job* j = (fnr_job*)p;
     _mm_setcsr(j->rep ? j->mxcsr : (_mm_getcsr() | 0xE040u));
     t_feed = j->dec; t_feed_n = j->ndec; t_feed_i = 0;
+    g_spu_iojrn_ever = 1;   /* spu_context.h: t_spu_dec_hook is read only once this is set (v00.26) */
     t_spu_dec_hook = fnr_dec_hook;
     t_force = j->mode; t_last_desc = NULL;
     g_spu_trampoline_fn = NULL;

@@ -21,6 +21,17 @@ SITES = {
     # v00.12: the same wait on another path, the minimum of seven 16-bit progress counters against r5 with only
     # the PPU spin hint (or 31,31,31) at its retry label: 43% of the main thread's samples in v00.11's profile
     "func_00466274": [("loc_0046627C", 2)],
+    # v00.40: the PPU main thread's waits for SPU work in the PS5 corridor (v00.39's profile). These are on the
+    # frame's critical path and the main thread has a core of its own (ps5_kit.c's placement), so they never yield
+    # or sleep: ppu_spin_backoff counts their time (the status line) and pauses (sites 3-5: GOWA_SPIN_MAIN).
+    #   3: func_003E8298 (the frame's top function) loops while the halfword at [[r30+0xC]+0xE0] is non-zero
+    #      (the spin another port's notes describe: 15% of their main thread; 1.2% of ours there)
+    "func_003E8298": [("loc_003E8900", 3)],
+    #   4: func_00416A00 waits for one job graph node, running the graph's scheduler (func_00416328: scans
+    #      every node's dependency counters, which the SPU jobs clear) on each turn
+    "func_00416A00": [("loc_00416A34", 4)],
+    #   5: func_00416600 runs a whole job graph to the end the same way
+    "func_00416600": [("loc_00416644", 5)],
 }
 
 

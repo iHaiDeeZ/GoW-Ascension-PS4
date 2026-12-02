@@ -168,6 +168,7 @@ typedef struct spu_channel {
 /* ---------------------------------------------------------------------------
  * SPU execution context
  * -----------------------------------------------------------------------*/
+struct spu_hot_tls;   /* below: the SPU path's per-thread hot state */
 typedef struct spu_context {
     /* 128 general-purpose 128-bit registers */
     SPU_ALIGN16 u128 gpr[128];
@@ -402,6 +403,45 @@ typedef struct spu_context {
      * manager then ran its buffer loop a second time on the job's registers
      * and died in its own assert (the song-freeze). */
     uint32_t drain_ret_pc;
+
+    /* The hot state (spu_hot_tls, below) of the host thread running this context: spu_run_with_halt sets it,
+     * the only way into lifted code. Lifted code (SPU_LIFTED_TU) reaches g_spu_trampoline_fn and the others
+     * through it instead of through an emulated thread-local (the PS5: ~7% of the SPU workers in v00.15). */
+    struct spu_hot_tls* hot;
+
+    /* v00.26: caches keyed by this context that were per-thread caches in emulated thread-locals
+     * (spu_channels.c; an __emutls_get_address call per use on the PS5). spu_context_init zeroes them.
+     *   mfc_engine: mfc_for's last answer, this context's MFC engine (struct mfc_engine*), valid while
+     *     mfc_engine_ctx is this very context and mfc_engine_gen the engine registry's generation -- the
+     *     test the per-thread t_mfc_last made (a context copied from another one does not match);
+     *     spu_mfc_release clears it.
+     *   rc_span_*: spu_rc_outside's span [lo, hi) of the live streamed-code slots (was t_rc_span), valid while
+     *     rc_span_ctx is this very context and rc_span_gen their claim generation -- t_rc_span's key (a copy
+     *     recomputes it).
+     *   llar_*: spu_mfc_atomic's GETLLAR spin note, the line and how often in a row (was t_ea / t_n). */
+    void*         mfc_engine;
+    const void*   mfc_engine_ctx;
+    long          mfc_engine_gen;
+    const void*   rc_span_ctx;
+    uint32_t      rc_span_gen, rc_span_lo, rc_span_hi;
+    uint32_t      llar_ea;
+    unsigned long llar_n;
+    /* v00.34 (SPU_DMA_REPEAT_CTX, spu_dma.h mfc_submit): this context's run of identical transfers (EA, LSA) and
+     * how many repeats; dma_rep_snap is every thread's MFC command count summed when the run reached the limit
+     * (dma_rep_snap_n repeats), so the check can tell whether any other SPU issued a command since. Zeroed by
+     * spu_context_init. */
+    uint32_t      dma_rep_ea, dma_rep_lsa, dma_rep_n, dma_rep_snap_n;
+    unsigned long long dma_rep_snap;
+    /* v00.34 (SPU_NG_MASK, spu_channels.c spu_overlay_note_get): which 1 KB blocks of local store the live
+     * streamed-code slots touch, computed with rc_span_* (same key, same generation); a GET that touches none of
+     * them evicts nothing. */
+    uint64_t      rc_span_blk[4];
+    /* v00.34 (SPU_FRAG_FUSE, spu_channels.c spu_dma_copy_scan8): the GET copy's SCAN8 candidates, bit k for the
+     * 128-byte step k of the frag_mask_size bytes it copied to frag_mask_ls; spu_overlay_note_get takes them for
+     * that very GET (same pointer and size) and clears frag_mask_ls. */
+    uint64_t      frag_mask[2];
+    const uint8_t* frag_mask_ls;
+    uint32_t      frag_mask_size;
 } spu_context;
 
 /* Reserved LS addresses (inside the kernel area, below the 0xA00 policy-module
@@ -814,8 +854,8 @@ void spu_indirect_branch(spu_context* ctx);
 extern SPU_THREAD_LOCAL uint32_t (*t_spu_dec_hook)(spu_context*, uint32_t);
 
 /* Pending cross-function transfer target; NULL when none. Thread-local: each
- * spu_context is pinned to one host thread for its lifetime. */
-extern SPU_THREAD_LOCAL void (*g_spu_trampoline_fn)(spu_context*);
+ * spu_context is pinned to one host thread for its lifetime. (A member of
+ * t_spu_hot below: g_spu_trampoline_fn is a macro for it.) */
 
 /* ---------------------------------------------------------------------------
  * SPU_DIRECT=1 (default off; my-changes/spu-cg2/README.md, T2): direct
@@ -838,8 +878,65 @@ extern SPU_THREAD_LOCAL void (*g_spu_trampoline_fn)(spu_context*);
  * t_spu_direct.depth stays ~0 and every exit sets the trampoline as before.
  * -----------------------------------------------------------------------*/
 typedef struct spu_direct_state { uint32_t depth, ret; } spu_direct_state;
-extern SPU_THREAD_LOCAL spu_direct_state t_spu_direct;
-extern SPU_THREAD_LOCAL int g_spu_drain_anyret;
+/* The SPU path's hot per-thread state in ONE thread-local (2026-12-01, PS5 v00.15): with emulated thread-locals
+ * (the PS5 build) every access is a call to __emutls_get_address and libkernel's pthread_getspecific (~10% of
+ * the SPU workers' time in v00.13), and the compiler computes a thread-local's address once a function per
+ * VARIABLE: a transfer touched three of them (g_spu_trampoline_fn, t_spu_direct, g_spu_drain_anyret), a drain
+ * step four. As members of one struct they share one address. The old names are macros for the members.
+ * v00.26: the drain path's other per-thread state too -- spu_drain.c's t_recent and t_dg were thread-locals of their
+ * own: with the I/O-journal pointer and the livelock note, eight __emutls_get_address calls on every spu_drain_loop
+ * entry, as clang computes a thread-local's address at a function's entry even for a branch that never runs -- and
+ * a pointer to spu_channels.c's per-thread block. A cache line of padding at either end (lead_pad_, tail_pad_):
+ * the PS5 allocates each emulated thread-local with malloc at its own alignment (and clang allows a thread-local at
+ * most 32-byte alignment there), so another SPU thread's thread-locals could otherwise share the block's first or
+ * last cache line -- written on every transfer and drain step. */
+#define SPU_LINE_PAD 64   /* bytes: a cache line */
+typedef struct spu_hot_tls {
+    char lead_pad_[SPU_LINE_PAD];     /* keeps other threads' data off the lines below */
+    void (*tramp_fn)(spu_context*);   /* g_spu_trampoline_fn: the pending cross-function transfer, NULL when none */
+    spu_direct_state direct;          /* t_spu_direct */
+    int drain_anyret;                 /* g_spu_drain_anyret */
+    unsigned pch_n;                   /* g_spu_pch_n */
+    uint32_t pch[8];                  /* g_spu_pch */
+    void* ib_memo;                    /* this thread's indirect-branch memo (spu_channels.c t_ib_memo), once looked up */
+    uint32_t recent_n;                /* spu_drain.c t_recent_n: drain steps noted (every step writes it) */
+    uint32_t dg_n;                    /* spu_drain.c t_dg.n: drain entries noted */
+    uint32_t recent[32];              /* t_recent: the last 32 drain steps' pcs, for post-mortems */
+    uint32_t dg_ring[24];             /* t_dg.ring: the last 24 drain sites, for the depth report */
+    void* ch;                         /* spu_channels.c's per-thread block (spu_ch_tls), once looked up */
+    void* dma_act;                    /* v00.34: this thread's MFC command counter (SPU_DMA_REPEAT_CTX), once claimed */
+    char tail_pad_[SPU_LINE_PAD];     /* (lead_pad_) */
+} spu_hot_tls;
+extern SPU_THREAD_LOCAL spu_hot_tls t_spu_hot;
+#define g_spu_trampoline_fn (t_spu_hot.tramp_fn)
+#define t_spu_direct (t_spu_hot.direct)
+#define g_spu_drain_anyret (t_spu_hot.drain_anyret)
+#define g_spu_pch (t_spu_hot.pch)
+#define g_spu_pch_n (t_spu_hot.pch_n)
+#if (defined(SPU_LIFTED_TU) || defined(SPU_HOT_VIA_CTX)) && defined(__PROSPERO__)
+/* Lifted code on the PS5 (emulated thread-locals; native ones elsewhere are one %fs access, cheaper than this):
+ * the same struct through the context, no emulated-TLS call per transfer. */
+static inline __attribute__((always_inline)) spu_hot_tls* spu_hot_of(spu_context* c)
+{
+    /* No fallback to the thread-local: a NULL check with an emulated-TLS call beside every access made the
+     * lifted code 3.9 MB bigger (126,514 call sites). spu_run_with_halt is the only way into lifted code and
+     * sets it (spu_lifted_thread.c, spu_lifted_job.h, spurs_job.c, spurs_policy.c, spu_raw.c all go through it). */
+    return c->hot;
+}
+#  undef g_spu_trampoline_fn
+#  undef t_spu_direct
+#  undef g_spu_drain_anyret
+#  undef g_spu_pch
+#  undef g_spu_pch_n
+#  define g_spu_trampoline_fn (spu_hot_of(ctx)->tramp_fn)
+#  define t_spu_direct (spu_hot_of(ctx)->direct)
+#  define g_spu_drain_anyret (spu_hot_of(ctx)->drain_anyret)
+#  define g_spu_pch (spu_hot_of(ctx)->pch)
+#  define g_spu_pch_n (spu_hot_of(ctx)->pch_n)
+#else
+/* Elsewhere, and in the files that do not take the hot state through the context: the thread-local itself. */
+#  define spu_hot_of(c) ((void)(c), &t_spu_hot)
+#endif
 extern int g_spu_direct;                 /* SPU_DIRECT: -1 unread, 0 off, 1 on */
 int spu_direct_init(void);
 static inline int spu_direct_on(void) { const int d = g_spu_direct; return d >= 0 ? d : spu_direct_init(); }
@@ -893,6 +990,16 @@ static inline int spu_direct_on(void) { const int d = g_spu_direct; return d >= 
 extern int g_spu_ch_fast;                /* spu_channels.c s_ch_fast */
 struct spu_iojrn_ops;
 extern SPU_THREAD_LOCAL const struct spu_iojrn_ops* t_spu_iojrn;
+/* 1 once any thread set an I/O journal (spu_fnrec.c's record/replay, a test feature): until then nobody reads
+ * the thread-local (an emulated-TLS call on every channel access, DMA and drain step on the PS5). */
+extern int g_spu_iojrn_ever;
+/* v00.26: and then through spu_iojrn_tls() (spu_drain.c), out of line. A caller that names the thread-local itself
+ * gets its address computed -- an emulated-TLS call on the PS5 -- at its entry, gate or no gate: clang hoists
+ * thread-local addresses (spu_drain_loop paid it on every entry, 31 lifted functions too). Whoever sets t_spu_iojrn
+ * or a hook read behind this gate (t_spu_dec_hook, t_spu_atomic_hook, t_spu_ib_hook, t_spu_ksvc_hook) sets
+ * g_spu_iojrn_ever first. */
+const struct spu_iojrn_ops* spu_iojrn_tls(void);
+#define SPU_IOJRN() (__builtin_expect(g_spu_iojrn_ever != 0, 0) ? spu_iojrn_tls() : (const struct spu_iojrn_ops*)0)
 u128 spu_rdch(spu_context* ctx, uint32_t channel);
 void spu_wrch(spu_context* ctx, uint32_t channel, u128 value);
 static inline __attribute__((always_inline)) void spu_wrch_k(spu_context* ctx, uint32_t ch, u128 value)
@@ -913,7 +1020,7 @@ static inline __attribute__((always_inline)) void spu_wrch_k(spu_context* ctx, u
 }
 static inline __attribute__((always_inline)) u128 spu_rdch_k(spu_context* ctx, uint32_t ch)
 {
-    if (__builtin_expect(g_spu_ch_fast > 0, 1) && !t_spu_iojrn) {
+    if (__builtin_expect(g_spu_ch_fast > 0, 1) && !SPU_IOJRN()) {
         switch (ch) {
         case MFC_RdTagStat:    return spu_make_preferred_u32(ctx->mfc_tag_status);
         case MFC_RdAtomicStat: return spu_make_preferred_u32(ctx->atomic_stat);
@@ -941,8 +1048,7 @@ void spu_drain_call(spu_context* ctx, uint32_t return_pc);
 /* Ring of the last PCs this SPU thread executed, for the unlifted-branch
  * report. The dispatcher records indirect branches; SPU_DRAIN records every
  * trampoline hop, which is the one that actually precedes a bad branch. */
-extern SPU_THREAD_LOCAL uint32_t g_spu_pch[8];
-extern SPU_THREAD_LOCAL unsigned g_spu_pch_n;
+/* g_spu_pch / g_spu_pch_n: members of t_spu_hot (above). */
 
 /* Central per-transfer hooks (stubbed in spu_drain.c until their milestones). */
 void yz_lockstep_tick(spu_context* ctx);             /* round-robin token gate */

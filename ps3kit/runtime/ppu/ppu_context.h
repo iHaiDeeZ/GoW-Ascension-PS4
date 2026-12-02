@@ -98,6 +98,11 @@ typedef struct ppu_context {
     /* VRSAVE (SPR 256): software-managed; kept so mfspr returns what mtspr wrote */
     uint32_t vrsave;
 
+    /* The pending cross-fragment tail call of the lifted code when it is built with PPU_TRAMP_CTX (the
+     * title's tools/tramp_ctx_patch.py; the thread-local g_trampoline_fn otherwise). Always here, so the
+     * layout is the same in every translation unit and matches the lift's ppu_recomp.h. */
+    void   (*tramp_fn)(void*);
+
 } ppu_context;
 
 /* ---------------------------------------------------------------------------

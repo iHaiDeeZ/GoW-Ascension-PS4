@@ -1494,8 +1494,30 @@ static void pt_restore(uint32_t addr) { for (int i=0;i<g_pt_n;i++) if (g_pt_addr
 #endif
 /* Stack of currently-executing indirect-call (vtable) targets on this thread, so a
  * write hook can name the virtual method that is running when it writes a value. */
+/* PPU_DISPATCH_TLS1: this thread's dispatch state (the vcall stack, the depth below,
+ * ps3_indirect_call_to's target) in ONE thread-local block. Where TLS is emulated
+ * (the PS5 build, -femulated-tls) every distinct thread-local costs a call to
+ * __emutls_get_address (and pthread_getspecific) in each function that touches it:
+ * ps3_indirect_call's fast path made five such calls per guest indirect call, these
+ * four of them; one block is one call. Same values, same per-thread lifetime. */
+#if defined(PPU_DISPATCH_TLS1) && PPU_DISPATCH_TLS1
+struct ppu_dispatch_tls {
+    int      dispatch_depth;
+    int      vcall_sp;
+    int      icall_target_set;
+    uint32_t icall_target;
+    uint32_t vcall_stk[128];
+};
+static PPU_THREAD_LOCAL ppu_dispatch_tls t_dispatch;
+#define g_vcall_stk        (t_dispatch.vcall_stk)
+#define g_vcall_sp         (t_dispatch.vcall_sp)
+#define g_dispatch_depth   (t_dispatch.dispatch_depth)
+#define g_icall_target     (t_dispatch.icall_target)
+#define g_icall_target_set (t_dispatch.icall_target_set)
+#else
 static PPU_THREAD_LOCAL uint32_t g_vcall_stk[128];
 static PPU_THREAD_LOCAL int      g_vcall_sp = 0;
+#endif
 /* Nesting depth of ps3_indirect_call on this host thread (the recursion guard
  * in ps3_indirect_call_impl). A host coroutine that runs guest code and ends by
  * switching away from inside an indirect call never unwinds its frames, so one
@@ -1505,7 +1527,9 @@ static PPU_THREAD_LOCAL int      g_vcall_sp = 0;
  * switches away and restoring it when it switches back; threads that never
  * switch keep using their thread-local count. The vcall stack pointer leaks
  * the same way. */
+#if !(defined(PPU_DISPATCH_TLS1) && PPU_DISPATCH_TLS1)
 static PPU_THREAD_LOCAL int      g_dispatch_depth = 0;
+#endif
 extern "C" int* ps3_ppu_dispatch_depth_slot(void) { return &g_dispatch_depth; }
 extern "C" int* ps3_ppu_vcall_sp_slot(void) { return &g_vcall_sp; }
 
@@ -1695,6 +1719,11 @@ extern "C" void vm_inl_refresh(void)
     vm_inl_hle  = VM_HLE_INJECT_BASE + 0x2008u;
     vm_inl_span = vm_inline_ok ? span : 0u;
     vm_st_span  = vm_inline_ok && vm_store_inline_ok ? span : 0u;
+    /* SPU_WTRACE armed: every store out of line, where the trace is. SPU_WTRACE is in the write-diagnostic list
+     * below, but that list is read by a static constructor, before a console port's env.txt is applied
+     * (gowa_ps4.cpp load_env_file); spu_wtrace_init runs before ppu_load_elf, so the window is known here. The
+     * stack stores never tested the window, and PPU_VM_FAST's other stores (ppu_vm_fast.h) rely on this. */
+    if (g_wtrace_span || g_wtrace_span2) vm_st_span = 0u;
     if (vm_st_span) {
         g_ppu_stk_map = g_spu_coh_bitmap;
     } else {
@@ -2212,8 +2241,17 @@ void flow_lookup_alloc(unsigned int p) {
     else      fprintf(stderr, "[alloc-tag] garbage obj 0x%08X is in NO live alloc -> use-after-free or pool/untracked\n", p);
 }
 
-/* Cross-fragment trampoline pointer (matches the lifted header's TLS decl). */
+/* Cross-fragment trampoline pointer (matches the lifted header's TLS decl).
+ * PPU_TRAMP_CTX (a lift patched by the title's tools/tramp_ctx_patch.py): the pending
+ * call waits in ctx->tramp_fn instead and every drain below reads PPU_TRAMP(ctx). The
+ * thread-local is then left undefined on purpose: a lift that was not patched still
+ * names it, and the link fails instead of tail calls going missing. */
+#ifndef PPU_TRAMP
+#  define PPU_TRAMP(c) g_trampoline_fn   /* a lift header older than tramp_ctx_patch.py */
+#endif
+#if !(defined(PPU_TRAMP_CTX) && PPU_TRAMP_CTX)
 extern "C" PPU_THREAD_LOCAL void (*g_trampoline_fn)(void*) = nullptr;
+#endif
 
 /* Per-thread active guest context, for the crash handler to report the guest PC
  * (ctx->pc, updated by lifted code at block boundaries) of a host AV. */
@@ -2661,8 +2699,10 @@ static void icall_hist(ppu_context* ctx, uint32_t tgt, int phase)
 
 /* ps3_indirect_call_to: dispatch to an explicit guest target with CTR left as
  * the guest had it (b<cond>lrl branches through LR; CTR must not change). */
+#if !(defined(PPU_DISPATCH_TLS1) && PPU_DISPATCH_TLS1)   /* else in t_dispatch (above) */
 static PPU_THREAD_LOCAL uint32_t g_icall_target;
 static PPU_THREAD_LOCAL int      g_icall_target_set;
+#endif
 extern "C" void ps3_indirect_call(ppu_context* ctx);
 extern "C" void ps3_indirect_call_to(ppu_context* ctx, uint32_t target)
 {
@@ -2712,9 +2752,9 @@ extern "C" void ps3_indirect_call(ppu_context* ctx)
             if (g_vcall_sp < 128) g_vcall_stk[g_vcall_sp] = addr;
             g_vcall_sp++;
             fn(ctx);
-            while (g_trampoline_fn) {
-                void (*tf)(void*) = g_trampoline_fn;
-                g_trampoline_fn = 0;
+            while (PPU_TRAMP(ctx)) {
+                void (*tf)(void*) = PPU_TRAMP(ctx);
+                PPU_TRAMP(ctx) = 0;
                 tf(ctx);
             }
             if (g_vcall_sp > 0) g_vcall_sp--;
@@ -3064,9 +3104,9 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
         if (g_vcall_sp < 128) g_vcall_stk[g_vcall_sp] = addr;
         g_vcall_sp++;
         fn(ctx);
-        while (g_trampoline_fn) {
-            void (*tf)(void*) = g_trampoline_fn;
-            g_trampoline_fn = 0;
+        while (PPU_TRAMP(ctx)) {
+            void (*tf)(void*) = PPU_TRAMP(ctx);
+            PPU_TRAMP(ctx) = 0;
             if (_tf) ctx->gpr[2] = _toc0;
             tf(ctx);
         }
@@ -3995,7 +4035,7 @@ static void ppu_thread_entry_trampoline(ppu_context* ctx)
     }
     g_active_ctx = ctx;
     fn(ctx);
-    while (g_trampoline_fn) { void (*tf)(void*) = g_trampoline_fn; g_trampoline_fn = 0; tf(ctx); }
+    while (PPU_TRAMP(ctx)) { void (*tf)(void*) = PPU_TRAMP(ctx); PPU_TRAMP(ctx) = 0; tf(ctx); }
 }
 
 /* Install that trampoline without going through ppu_run().
@@ -4087,7 +4127,7 @@ extern "C" uint64_t ppu_guest_call(uint32_t opd_addr,
 #endif
     g_active_ctx = &ctx;
     fn(&ctx);
-    while (g_trampoline_fn) { void (*tf)(void*) = g_trampoline_fn; g_trampoline_fn = 0; tf(&ctx); }
+    while (PPU_TRAMP(&ctx)) { void (*tf)(void*) = PPU_TRAMP(&ctx); PPU_TRAMP(&ctx) = 0; tf(&ctx); }
     g_active_ctx = saved_active;
     return ctx.gpr[3];
 }
@@ -4127,7 +4167,7 @@ extern "C" uint64_t ppu_guest_call_ct(uint32_t code, uint32_t toc,
 #endif
     g_active_ctx = &ctx;
     fn(&ctx);
-    while (g_trampoline_fn) { void (*tf)(void*) = g_trampoline_fn; g_trampoline_fn = 0; tf(&ctx); }
+    while (PPU_TRAMP(&ctx)) { void (*tf)(void*) = PPU_TRAMP(&ctx); PPU_TRAMP(&ctx) = 0; tf(&ctx); }
     g_active_ctx = saved_active;
     return ctx.gpr[3];
 }
@@ -4296,7 +4336,7 @@ extern "C" int ppu_run(uint32_t entry_opd, uint32_t stack_top)
     g_active_ctx = &ctx;
     ppu_resv_register(&ctx);   /* main/entry thread: join the reservation set too */
     fn(&ctx);
-    while (g_trampoline_fn) { void (*tf)(void*) = g_trampoline_fn; g_trampoline_fn = 0; tf(&ctx); }
+    while (PPU_TRAMP(&ctx)) { void (*tf)(void*) = PPU_TRAMP(&ctx); PPU_TRAMP(&ctx) = 0; tf(&ctx); }
     return 0;
 }
 

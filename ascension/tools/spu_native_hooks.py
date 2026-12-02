@@ -31,6 +31,9 @@ def main():
         if not os.path.exists(path):
             sys.exit("spu_native_hooks: no lifted module %s (%s)" % (module, path))
         src = open(path, encoding="utf-8").read()
+        if src.startswith("/* SPU_REGPASS"):
+            sys.exit("spu_native_hooks: %s: spu_regpass.py already ran on this lift; entry hooks go in before it "
+                     "(scripts/relift-spu-wb.sh)" % path)
         changed = False
         for func, native in sorted(funcs.items()):
             takes = native.startswith("?")

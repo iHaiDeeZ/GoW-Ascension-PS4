@@ -599,9 +599,9 @@ static volatile int s_dsp_kind_ready;
  * offsets/formats, FRONT_FACE, cull, index array registers, ...) are PLAIN except the four switch cases there
  * (BEGIN_END, DRAW_ARRAYS, INLINE_ARRAY, DRAW_INDEX_ARRAY): vtx_const_fold, the immediate-vertex test and the two
  * upload windows do nothing for those methods, so the effects are the same, without the test chain. The walker
- * uses s_dsp_kind_p = s_dsp_kind2 while W2_FIFO is active (rsx_dispatch_w2_set). */
+ * uses rsx_dsp_kind_p = s_dsp_kind2 while W2_FIFO is active (rsx_dispatch_w2_set). */
 static u8 s_dsp_kind2[RSX_DSP_NUM_REGS];
-static const u8* s_dsp_kind_p = s_dsp_kind;
+const u8* rsx_dsp_kind_p = s_dsp_kind;   /* W2_RUN: extern (rsx_dispatch.h) */
 
 /* Does dsp_method_effects do anything for this (masked) method? Mirrors its
  * tests one for one. */
@@ -681,7 +681,7 @@ void rsx_dispatch_method(rsx_dispatch* rsx, u32 method, u32 arg)
     if (__builtin_expect(table < 0, 0))
         table = dsp_table_decide();
     if (__builtin_expect(table, 1)) {
-        const u8 k = s_dsp_kind_p[idx];
+        const u8 k = rsx_dsp_kind_p[idx];
         if (k == DSP_K_PLAIN)
             return;
         if (k == DSP_K_CONST) {
@@ -715,8 +715,8 @@ static int w2_quiet_ok(void)
 }
 void rsx_dispatch_w2_set(int on)
 {
-    if (on && rsx_dispatch_table == 1 && s_dsp_kind_ready) s_dsp_kind_p = s_dsp_kind2;
-    else s_dsp_kind_p = s_dsp_kind;
+    if (on && rsx_dispatch_table == 1 && s_dsp_kind_ready) rsx_dsp_kind_p = s_dsp_kind2;
+    else rsx_dsp_kind_p = s_dsp_kind;
 }
 int rsx_dispatch_w2_nop_run(rsx_dispatch* rsx, u32 count, u32 last_arg)
 {
@@ -788,7 +788,7 @@ __attribute__((noinline)) static void dsp_w2_bad(u32 method, u32 arg)
     if (n++ < 8)
         fprintf(stderr, "[rsx-dispatch] method 0x%05X (arg 0x%08X) out of range -- dropped\n", method, arg);
 }
-__attribute__((noinline)) static void dsp_w2_changed(rsx_dispatch* rsx, u32 idx, u32 arg)
+__attribute__((noinline)) void rsx_dispatch_w2_changed(rsx_dispatch* rsx, u32 idx, u32 arg)   /* W2_RUN: extern */
 {
     dsp_pso_note(rsx, idx, arg);   /* regs[idx] != arg here: its counters move as in the inline test */
 }
@@ -806,13 +806,13 @@ void rsx_dispatch_method_w2(rsx_dispatch* rsx, u32 method, u32 arg)
     const u32 idx = method >> 2;
     if (__builtin_expect(idx >= RSX_DSP_NUM_REGS, 0)) { dsp_w2_bad(method, arg); return; }
     rsx->seen[idx]++;
-    if (__builtin_expect(rsx_dsp_pso_epoch_on, 0) && rsx->regs[idx] != arg) dsp_w2_changed(rsx, idx, arg);   /* LD_PSO_SAME */
+    if (__builtin_expect(rsx_dsp_pso_epoch_on, 0) && rsx->regs[idx] != arg) rsx_dispatch_w2_changed(rsx, idx, arg);   /* LD_PSO_SAME */
     rsx->regs[idx] = arg;
     int table = rsx_dispatch_table;
     if (__builtin_expect(table < 0, 0))
         table = dsp_table_decide();
     if (__builtin_expect(table, 1)) {
-        const u8 k = s_dsp_kind_p[idx];
+        const u8 k = rsx_dsp_kind_p[idx];
         if (k == DSP_K_PLAIN)
             return;
         if (k == DSP_K_CONST) {

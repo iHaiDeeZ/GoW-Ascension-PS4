@@ -59,9 +59,13 @@ static u64 get_timestamp_ns(void)
 #else
 static u64 get_timestamp_ns(void)
 {
+#if defined(__PROSPERO__)
+    return (u64)ps3__mono_ns();   /* the TSC (win32_compat.h ps3__mono_ns): clock_gettime is a 0.9 us system call on the PS5 */
+#else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (u64)ts.tv_sec * 1000000000ULL + (u64)ts.tv_nsec;
+#endif
 }
 #endif
 
@@ -587,6 +591,12 @@ s32 cellGcmInit(u32 cmdSize, u32 ioSize, u32 ioAddress)
  * (the title only learns IO offsets from MapMainMemory). Returns the IO offset
  * or 0xFFFFFFFF. Call it before the title's own mappings (g_gcm_init_hook). */
 void (*g_gcm_init_hook)(void) = 0;
+/* EDGE6 (ascension edge6.c): the labels of SPUs 4-5's EDGE rings live in its region, not in the label window. An EDGE
+ * job writes `label & 0xFF0` into the hole, so they share the offsets of other EDGE labels and are told apart by the
+ * value (a position in one of their rings). Asked at every label release -- the texture-read and back-end releases
+ * (rsx_commands.c) and NV406E's (below) -- and NV406E acquire with the offset and the value: 0, not one of them (the
+ * walker goes on as before); a release, 1: written there; an acquire, 1: not yet (wait), 2: done. NULL: none. */
+int (*g_gcm_label_hook)(u32 off, u32 value, int acquire) = 0;
 #define GCM_EXTRA_IO_BASE 0x10000000u
 static u32 s_gcm_extra_io_size;
 u32 gcm_map_extra(u32 ea, u32 size)
@@ -915,6 +925,8 @@ unsigned long long ps3_ms_now(void)
 {
 #ifdef _WIN32
     return (unsigned long long)GetTickCount64();
+#elif defined(__PROSPERO__)
+    return ps3__mono_ns() / 1000000ull;   /* the TSC (win32_compat.h ps3__mono_ns): clock_gettime is a 0.9 us system call on the PS5 */
 #else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -1067,6 +1079,28 @@ static int gcm_local_extent_bad(int local, u32 offset, u64 end, const char* what
     return 1;
 }
 
+/* LD_BLIT_NT=1 (default 0, a test: measure first, as LD_VCOPY_NT was): an unscaled 32-bit NV3089 blit's rows are
+ * copied into guest memory with streaming stores (whole 64-byte lines, one SFENCE after the last row) instead of
+ * memmove: ~0.55 us a draw at the user's save went to these copies (memcpy called from nv3089_blit), most of it the
+ * destination lines read before they are written (guest memory is write-back). The same bytes at the same place;
+ * a row whose source and destination overlap, a row under 256 bytes, and the partial lines at its ends keep
+ * memmove. The SFENCE orders the rows before every later store of the walker (the label and report writes that
+ * tell the guest the blit is done). SSE2 streaming stores: every x86-64 host has them. */
+#include <emmintrin.h>
+static int s_gcm_blit_nt = -1;
+static void gcm_copy_lines_nt(u8* d, const u8* s, size_t n)   /* n >= 256, no overlap; no fence (the caller's) */
+{
+    const size_t head = (64u - ((uintptr_t)d & 63u)) & 63u;
+    memcpy(d, s, head);
+    d += head; s += head; n -= head;
+    for (; n >= 64; n -= 64, d += 64, s += 64) {
+        const __m128i a = _mm_loadu_si128((const __m128i*)s), b = _mm_loadu_si128((const __m128i*)(s + 16));
+        const __m128i c = _mm_loadu_si128((const __m128i*)(s + 32)), e = _mm_loadu_si128((const __m128i*)(s + 48));
+        _mm_stream_si128((__m128i*)d, a); _mm_stream_si128((__m128i*)(d + 16), b);
+        _mm_stream_si128((__m128i*)(d + 32), c); _mm_stream_si128((__m128i*)(d + 48), e);
+    }
+    memcpy(d, s, n);
+}
 static void nv3089_blit(void)
 {
     u32 out_w = s_nv3089.out_sz & 0xFFFF, out_h = s_nv3089.out_sz >> 16;
@@ -1253,6 +1287,8 @@ static void nv3089_blit(void)
     extern u8* vm_base;
     extern int spu_coh_is_reserved(u32 addr);
     const int row_copy = bpp == 4 && s_nv3089.ds_dx == 0x100000u;
+    if (s_gcm_blit_nt < 0) { const char* e = getenv("LD_BLIT_NT"); s_gcm_blit_nt = e && e[0] == '1'; }
+    int nt_rows = 0;   /* LD_BLIT_NT: streaming rows written, fenced after the loop */
     for (u32 y = 0; y < out_h; y++) {
         u32 dy = out_y + y;
         if (dy < cy0 || dy >= cy1) continue;
@@ -1268,7 +1304,13 @@ static void nv3089_blit(void)
             const u32 len = (xb - xa) * 4u;
             int resv = 0;
             for (u32 l = d & ~127u; l < d + len && !resv; l += 128u) resv = spu_coh_is_reserved(l);
-            if (!resv) { memmove(vm_base + d, vm_base + s, len); continue; }
+            if (!resv) {
+                if (s_gcm_blit_nt && len >= 256u && ((u64)d + len <= s || (u64)s + len <= d)) {   /* LD_BLIT_NT */
+                    gcm_copy_lines_nt(vm_base + d, vm_base + s, len);
+                    nt_rows = 1;
+                } else memmove(vm_base + d, vm_base + s, len);
+                continue;
+            }
         }
         for (u32 x = 0; x < out_w; x++) {
             u32 dx = out_x + x;
@@ -1282,6 +1324,7 @@ static void nv3089_blit(void)
             else               vm_write8(d, vm_read8(s));
         }
     }
+    if (nt_rows) _mm_sfence();   /* LD_BLIT_NT */
     if (bpp == 4) {
         const u32 x0 = out_x > cx0 ? out_x : cx0, y0 = out_y > cy0 ? out_y : cy0;
         const u32 x1 = (out_x + out_w < cx1) ? out_x + out_w : cx1;
@@ -1613,6 +1656,10 @@ static long s_pkh_us = -1;
 static _Thread_local int t_pkh_in_run;          /* between cellGcm_park_run_begin and the flush */
 static _Thread_local u32 t_pkh_mask;            /* the s_pkh_ea slots this thread's run holds */
 static _Thread_local u32 t_pkh_tail_ea;         /* the last park this run rewrote, 0 = none */
+/* Whether any thread has ever set its t_pkh_tail_ea and t_pkh_mask (v00.26; both are set in one branch of
+ * gcm_note_spu_put, after this): until one has, every thread's copies are 0, and the per-PUT and per-job code need
+ * not read them (each read is an emulated-TLS call on the PS5). */
+static volatile int s_pkh_tail_ever;
 static volatile unsigned long long s_pkh_n, s_pkh_flush, s_pkh_timeout, s_pkh_wait_us, s_pkh_wait_max,
                                    s_pkh_rewrites, s_pkh_tail, s_pkh_full;
 static long gcm_park_hold_us(void)
@@ -1633,6 +1680,7 @@ static void gw_pje_check(int where);   /* walker2 GW_PJE, below */
 void cellGcm_park_job_end(void)
 {
     gw_pje_check(0);
+    if (!s_pkh_tail_ever) return;   /* t_pkh_tail_ea and t_pkh_mask are still 0 */
     t_pkh_tail_ea = 0;
     if (!t_pkh_mask) return;
     for (int i = 0; i < GCM_PKH_N; i++)
@@ -1645,8 +1693,8 @@ void cellGcm_park_kick_flush(void)
     int kick = 0;
     gw_pje_check(1);
     t_pkh_in_run = 0;
-    t_pkh_tail_ea = 0;
-    if (t_pkh_mask) {
+    if (s_pkh_tail_ever) t_pkh_tail_ea = 0;
+    if (s_pkh_tail_ever && t_pkh_mask) {
         for (int i = 0; i < GCM_PKH_N; i++)
             if (t_pkh_mask & (1u << i)) __atomic_store_n(&s_pkh_ea[i], 0u, __ATOMIC_RELEASE);
         t_pkh_mask = 0;
@@ -1823,14 +1871,17 @@ void gcm_note_spu_put(u32 ea, u32 size)
 {
     /* GCM_PARK_HOLD_US: a PUT of this run into the 64 KB after a park it
      * rewrote, i.e. more of that segment written after the rewrite. */
-    { const u32 te = t_pkh_tail_ea;
-      if (te && ea != te && ea - te < 0x10000u) __atomic_add_fetch(&s_pkh_tail, 1ull, __ATOMIC_RELAXED); }
+    if (__builtin_expect(s_pkh_tail_ever != 0, 0)) {
+        const u32 te = t_pkh_tail_ea;
+        if (te && ea != te && ea - te < 0x10000u) __atomic_add_fetch(&s_pkh_tail, 1ull, __ATOMIC_RELAXED);
+    }
     /* A PUT over the park word the walker stands on: it starts the next
      * segment (the rest of which the same job may still be writing). */
     { const u32 pe = s_pk_ea;
       if (pe && pe - ea < size && vm_read32(pe) != s_pk_word) {
           if (!s_pk_patch_t) s_pk_patch_t = ps3_qpc_us();
           if (t_pkh_in_run) {
+              s_pkh_tail_ever = 1;
               t_pkh_tail_ea = pe;
               __atomic_add_fetch(&s_pkh_rewrites, 1ull, __ATOMIC_RELAXED);
               if (gcm_park_hold_us()) {
@@ -2780,6 +2831,15 @@ static void gcm_flip_pace_block(void)
  * after names[k]. rsx_live_draw.c's hitch line (LD_HITCH_MS) reads their
  * change over one slow frame. */
 volatile unsigned long long g_gcm_walk_cum_us[8];
+#if !defined(_WIN32)
+#include <pthread.h>   /* pthread_self: g_gcm_walk_pass_thread */
+#endif
+/* The walk pass in progress (cellGcm_rsx_process_fifo): when it began (0: none), the thread walking and an address
+ * in the pass's outermost frame. rsx_live_draw.c's hitch line adds the pass's time so far to the walking (it reaches
+ * g_gcm_walk_cum_us only at the pass's end: a 335 ms frame read "walk 0" and the next one "walk 576"), and its
+ * hitch sampler (LD_HITCH_SAMPLE) signals that thread and reads its stack up to that frame. */
+volatile unsigned long long g_gcm_walk_pass_t0;
+volatile uintptr_t g_gcm_walk_pass_stack_hi, g_gcm_walk_pass_thread;
 static void gcm_walk_stats(unsigned long long t0, unsigned long long t1)
 {
     static int on = -1;
@@ -3143,14 +3203,16 @@ static inline void w2_pk_note(u32 type, u32 m, u32 count)
 }
 static int s_fifo_batch = -1, s_fifo_batch_verify;
 static unsigned long long s_fifo_batch_pk, s_fifo_batch_words, s_fifo_batch_bad;
-static int gcm_fifo_batch_on(void)
+__attribute__((noinline)) static void gcm_fifo_batch_init(void)
 {
-    if (s_fifo_batch < 0) {
-        const char* e = getenv("GCM_FIFO_BATCH");
-        const char* v = getenv("GCM_FIFO_BATCH_VERIFY");
-        s_fifo_batch_verify = v && *v && *v != '0';
-        s_fifo_batch = !(e && e[0] == '0');
-    }
+    const char* e = getenv("GCM_FIFO_BATCH");
+    const char* v = getenv("GCM_FIFO_BATCH_VERIFY");
+    s_fifo_batch_verify = v && *v && *v != '0';
+    s_fifo_batch = !(e && e[0] == '0');
+}
+static inline int gcm_fifo_batch_on(void)   /* W2_RUN: asked per packet, so the test is inline */
+{
+    if (__builtin_expect(s_fifo_batch < 0, 0)) gcm_fifo_batch_init();
     return s_fifo_batch;
 }
 /* A word the walker acts on itself after (or instead of) the lean calls. */
@@ -3160,7 +3222,7 @@ static inline int gcm_walk_special(u32 m)
 }
 /* Does a packet of `count` words starting at `method` (type 0: incrementing,
  * type 2: non-incrementing) carry one of those methods? */
-static int gcm_packet_has_special(u32 type, u32 method, u32 count)
+static inline __attribute__((always_inline)) int gcm_packet_has_special(u32 type, u32 method, u32 count)   /* inline: per packet */
 {
     static const u32 sp[6] = { 0x50u, 0x1A8u, 0x17C8u, 0x1800u, 0x1D70u, 0x1D74u };
     if (type != 0) return gcm_walk_special(method);
@@ -3168,6 +3230,22 @@ static int gcm_packet_has_special(u32 type, u32 method, u32 count)
     for (int k = 0; k < 6; k++)
         if (sp[k] >= method && sp[k] <= last) return 1;
     return 0;
+}
+/* W2_RUN (rsx_live_draw.c, default on): the words of a lean packet go to the live engine in one call,
+ * rsx_live_draw_method_run, which does for each word what the per-word loops below do for a lean word under
+ * GCM_RSX_STATE off and GCM_METHOD_HASH off: g_gcm_method_ea = its EA, then rsx_live_draw_method(m, arg).
+ * A packet qualifies when it holds none of the methods the walker acts on itself (gcm_packet_has_special's six)
+ * and not 0x1D6C (which also goes to rsx_process_method); the caller has the packet in one IO page. */
+extern volatile int g_w2_run_act;
+u32 rsx_live_draw_method_run(u32 method, u32 step, u32 dea0, u32 count);
+static inline __attribute__((always_inline)) int gcm_run_packet_ok(u32 type, u32 method, u32 count)
+{
+    if (type != 0) return !gcm_walk_special(method) && method != 0x1D6Cu;
+    const u32 last = method + (count - 1u) * 4u;
+    return !((0x50u >= method && 0x50u <= last) | (0x1A8u >= method && 0x1A8u <= last) |
+             (0x17C8u >= method && 0x17C8u <= last) | (0x1800u >= method && 0x1800u <= last) |
+             (0x1D6Cu >= method && 0x1D6Cu <= last) | (0x1D70u >= method && 0x1D70u <= last) |
+             (0x1D74u >= method && 0x1D74u <= last));
 }
 /* GCM_METHOD_HASH=1: a hash of every (method, argument) the walker hands the
  * live engine, printed with the word count at every flip word -- the same
@@ -3188,11 +3266,37 @@ static void gcm_mhash_frame(void)
     s_mhash = 0xCBF29CE484222325ull; s_mhash_n = 0;
 }
 
+/* GCM_FIFO_BATCH_VERIFY's per-packet check, out of the walker (the same statements it ran inline): the loop
+ * vectorizes with 256-bit registers, and inside gcm_rsx_process_fifo_unlocked that made clang put a vzeroupper
+ * before every later call of the walk (one per FIFO word on the per-word paths) and spill its broadcast constants
+ * at every entry. */
+__attribute__((noinline)) static void gcm_fifo_batch_verify_packet(u32 type, u32 method, u32 count, u32 subch, u32 dea0,
+                                                                   u32 step, int walk_lean)
+{
+    unsigned bad = 0;
+    for (u32 i = 0; i < count; i++) {
+        const u32 dea = gcm_io2ea(s_fifo_getoff + 4 + i * 4);
+        const u32 m = (type == 0) ? method + i * 4 : method;
+        const int lean = walk_lean && subch == 0 && !gcm_walk_special(m);
+        if (dea != dea0 + i * 4u || m != method + i * step || !lean ||
+            vm_read32(dea) != vm_read32(dea0 + i * 4u)) bad++;
+    }
+    s_fifo_batch_bad += bad != 0;
+    if (bad && s_fifo_batch_bad <= 8)
+        fprintf(stderr, "[fifo-batch] MISMATCH get=0x%X method=0x%04X count=%u type=%u: %u words%c",
+                s_fifo_getoff, method, count, type, bad, 10);
+}
 
 void cellGcm_rsx_process_fifo(void)
 {
     AcquireSRWLockExclusive(&s_gcm_fifo_lock);
     const unsigned long long t0 = ps3_qpc_us();
+    volatile char pass_frame = 0;   /* g_gcm_walk_pass_stack_hi: everything the pass calls is below it */
+    g_gcm_walk_pass_stack_hi = (uintptr_t)&pass_frame;
+#if !defined(_WIN32)
+    g_gcm_walk_pass_thread = (uintptr_t)pthread_self();
+#endif
+    __atomic_store_n(&g_gcm_walk_pass_t0, t0, __ATOMIC_RELEASE);
     t_in_fifo_walker = 1;
     s_pace_due_us = 0;   /* GCM_PACE_PRECISE: set again only if this pass stops on a held flip */
     gcm_rsx_process_fifo_unlocked();
@@ -3200,6 +3304,8 @@ void cellGcm_rsx_process_fifo(void)
     const unsigned long long t1 = ps3_qpc_us();
     __atomic_add_fetch(&g_perf_rsx_us, (long long)(t1 - t0), __ATOMIC_RELAXED);
     gcm_walk_stats(t0, t1);
+    __atomic_store_n(&g_gcm_walk_pass_t0, 0ull, __ATOMIC_RELEASE);
+    g_gcm_walk_pass_stack_hi = 0;
     ReleaseSRWLockExclusive(&s_gcm_fifo_lock);
 }
 
@@ -3631,9 +3737,11 @@ static void gcm_rsx_process_fifo_unlocked(void)
                           last_off = s_sema_offset; last_v = v;
                           printf("[sema] t=%llu ACQUIRE off=0x%X want 0x%08X has 0x%08X get=0x%X%c", (unsigned long long)ps3_ms_now(),
                                  s_sema_offset, v, vm_read32(la), s_fifo_getoff, 10); } }
+                    /* EDGE6 (g_gcm_label_hook): a label of its own -- 0 not one, release 1 done; acquire 1 waits, 2 passes */
+                    const int e6 = (m == 0x6Cu || m == 0x68u) && g_gcm_label_hook ? g_gcm_label_hook(s_sema_offset, v, m == 0x68u) : 0;
                     if (m == 0x64u)      s_sema_offset = v;
-                    else if (m == 0x6Cu) vm_write32(la, v);
-                    else if (m == 0x68u && vm_read32(la) != v) {
+                    else if (m == 0x6Cu) { if (!e6) vm_write32(la, v); }
+                    else if (m == 0x68u && (e6 ? e6 == 1 : vm_read32(la) != v)) {
             /* GCM_SEMA_ACQUIRE=1 makes ACQUIRE actually block, which is what
              * the hardware does. Off by default: a title whose label nothing
              * ever writes would wedge the drain permanently, and RELEASE on
@@ -3750,20 +3858,8 @@ static void gcm_rsx_process_fifo_unlocked(void)
                 if (dea0) {
                     extern u32 g_gcm_method_ea;
                     const u32 step = type == 0 ? 4u : 0u;
-                    if (s_fifo_batch_verify) {
-                        unsigned bad = 0;
-                        for (u32 i = 0; i < count; i++) {
-                            const u32 dea = gcm_io2ea(s_fifo_getoff + 4 + i * 4);
-                            const u32 m = (type == 0) ? method + i * 4 : method;
-                            const int lean = s_walk_lean && subch == 0 && !gcm_walk_special(m);
-                            if (dea != dea0 + i * 4u || m != method + i * step || !lean ||
-                                vm_read32(dea) != vm_read32(dea0 + i * 4u)) bad++;
-                        }
-                        s_fifo_batch_bad += bad != 0;
-                        if (bad && s_fifo_batch_bad <= 8)
-                            fprintf(stderr, "[fifo-batch] MISMATCH get=0x%X method=0x%04X count=%u type=%u: %u words%c",
-                                    s_fifo_getoff, method, count, type, bad, 10);
-                    }
+                    if (s_fifo_batch_verify)
+                        gcm_fifo_batch_verify_packet(type, method, count, subch, dea0, step, s_walk_lean);
                     /* W2_FIFO: a NOP / constant / program packet as one store (same register-file results) */
                     if (__builtin_expect(g_w2_fifo_act, 0) && s_walk_stateless) {
                         const u32 w2c = method == 0x0100u ? 1u : (method >= 0x1EFCu && method < 0x1F80u) ? 2u :
@@ -3781,6 +3877,11 @@ static void gcm_rsx_process_fifo_unlocked(void)
                     if (s_fifo_batch_verify && (s_fifo_batch_pk & 4095u) == 0)
                         fprintf(stderr, "[fifo-batch] %llu packets, %llu words batched; %llu mismatching packets%c",
                                 s_fifo_batch_pk, s_fifo_batch_words, s_fifo_batch_bad, 10);
+                    if (g_w2_run_act && s_walk_stateless && s_mhash_on <= 0 && gcm_run_packet_ok(type, method, count)) {
+                        rsx_live_draw_method_run(method, step, dea0, count);   /* W2_RUN: the loop below in one call */
+                        s_fifo_getoff += 4 + count * 4;
+                        continue;
+                    }
                     u32 m = method;
                     for (u32 i = 0; i < count; i++, m += step) {
                         const u32 dea = dea0 + i * 4u;
@@ -3804,6 +3905,19 @@ static void gcm_rsx_process_fifo_unlocked(void)
                     extern u32 g_gcm_method_ea;
                     if (s_mhash_on > 0) for (u32 i = 0; i < count; i++) gcm_mhash(method, vm_read32(gcm_io2ea(s_fifo_getoff + 4 + i * 4)));
                     g_gcm_method_ea = dl;
+                    s_fifo_getoff += 4 + count * 4;
+                    continue;
+                }
+            }
+            /* W2_RUN: a lean packet the batch path did not take (1-3 words) in one call too. Each of its words would
+             * take the per-word loop's lean branch below: subchannel 0, not special, and (one IO page) its EA the
+             * first word's plus its offset. GCM_FIFO_BATCH=0 keeps every packet word by word. */
+            if (g_w2_run_act && s_walk_lean && s_walk_stateless && subch == 0 && count && s_mhash_on <= 0 &&
+                gcm_run_packet_ok(type, method, count) && gcm_fifo_batch_on()) {
+                const u32 io0 = s_fifo_getoff + 4u, io1 = io0 + (count - 1u) * 4u;
+                const u32 dea0 = (io0 >> 20) == (io1 >> 20) ? gcm_io2ea(io0) : 0u;
+                if (dea0) {
+                    rsx_live_draw_method_run(method, type == 0 ? 4u : 0u, dea0, count);
                     s_fifo_getoff += 4 + count * 4;
                     continue;
                 }

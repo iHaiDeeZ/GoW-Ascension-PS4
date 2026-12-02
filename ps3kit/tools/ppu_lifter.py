@@ -255,6 +255,12 @@ extern PPU_LEAN_CONST uint32_t vm_inl_span, vm_st_span, vm_inl_hle;
 #  define PPU_VB_DECL
 #  define PPU_VB      vm_base
 #endif
+/* PPU_VM_FAST (CMake ASCENSION_PPU_VM_FAST): the inline guest accesses from ppu_vm_fast.h instead of the ones
+ * below -- one MOVBE per access, no ref-poll-word test on stores or on 8/16/64-bit loads, no SPU_WTRACE test,
+ * the reservation bit read as one aligned word. Same values, same bytes, same out-of-line conditions. */
+#if defined(PPU_VM_FAST) && defined(PPU_LEAN_STORES) && defined(__x86_64__) && !defined(PPU_VM_INL_CHECKS) && !defined(PPU_NO_INLINE_LOADS) && !defined(PPU_NO_INLINE_STORES)
+#include "ppu_vm_fast.h"
+#else
 PPU_MEM_INL int vm_inl_ok(uint32_t ea, uint32_t n)
 {
 #ifndef PPU_VM_INL_CHECKS
@@ -505,6 +511,7 @@ PPU_MEM_INL int vm_stk_run_ok(uint64_t a, uint32_t len)
 #define vm_stk_write32g(ok, a, v) vm_write32(a, v)
 #define vm_stk_write64g(ok, a, v) vm_write64(a, v)
 #endif
+#endif /* PPU_VM_FAST */
 
 /* Syscall handler */
 #ifdef __cplusplus
@@ -1201,7 +1208,8 @@ _RC_FLUSH_MASK = (1 << 64) | (1 << 65)
 
 
 def _cache_regs(body: list[str], wt_mask: int = _RC_WT_MASK,
-                flush_mask: int = _RC_FLUSH_MASK) -> list[str]:
+                flush_mask: int = _RC_FLUSH_MASK, entry_valid: bool = False,
+                last_write: bool = False) -> list[str]:
     """The register-caching rewrite of one function body (see above). `body`
     is the list of lines between the function's braces; returns the new list.
 
@@ -1213,7 +1221,16 @@ def _cache_regs(body: list[str], wt_mask: int = _RC_WT_MASK,
     statement that hands ctx out and before every return. A label keeps a
     slot in L when a predecessor has it in L and the code after the label
     reads it (or it may be dirty); predecessors that have it in C load it on
-    their edge."""
+    their edge.
+    entry_valid: every local is valid (L) at entry -- they are all loaded
+    from ctx by their declarations, ahead of the first statement -- so the
+    first use after entry loads nothing again (--cg wb).
+    last_write: a write-back slot is stored right after a write that is its
+    LAST before the next place ctx is handed out or the function returns (no
+    path from the line writes it again first): that store would happen there
+    anyway, and made now the value need not stay in a host register (or a
+    spill slot) until then. A slot that is written again first stays dirty in
+    its local, so its overwritten values never reach ctx (--cg wb)."""
     n = len(body)
     kind = [""] * n          # "label" | "sync" | "plain"
     uses = [0] * n           # slots read
@@ -1278,6 +1295,41 @@ def _cache_regs(body: list[str], wt_mask: int = _RC_WT_MASK,
     end_falls = n == 0 or falls[n - 1]
     flushable = flush_mask & ~wt_mask
 
+    # last_write: rw_in[i] = the write-back slots some path from line i writes
+    # (in a plain line) before it reaches a statement that hands ctx out, a
+    # return or the end of the body (backward, may). A plain line stores, at
+    # every way out, the slots it writes that no path after it writes again
+    # first (line_wt): the stores the write-back would make later, made early.
+    line_wt = [writes[i] & wt_mask for i in range(n)]
+    if last_write and flushable:
+        rw_in = [0] * n
+        work = list(range(n))
+        inq = [True] * n
+        while work:
+            i = work.pop()
+            inq[i] = False
+            out = 0
+            for t in succs[i]:
+                out |= rw_in[t]
+            if kind[i] == "sync":
+                v = 0
+            elif kind[i] == "label":
+                v = out
+            else:
+                v = (writes[i] & flushable) | out
+            if v != rw_in[i]:
+                rw_in[i] = v
+                for p in preds[i]:
+                    if p >= 0 and not inq[p]:
+                        inq[p] = True
+                        work.append(p)
+        for i in range(n):
+            if kind[i] == "plain" and writes[i] & flushable:
+                after = 0
+                for t in succs[i]:
+                    after |= rw_in[t]
+                line_wt[i] |= writes[i] & flushable & ~after
+
     # Backward liveness of the locals: read before being overwritten. A
     # statement that hands ctx out ends every live range (whatever is read
     # after it is loaded from ctx again).
@@ -1309,10 +1361,14 @@ def _cache_regs(body: list[str], wt_mask: int = _RC_WT_MASK,
     d_in = [0] * n
 
     def l_out(i):
-        return 0 if i < 0 or kind[i] == "sync" else l_in[i] | refs[i]
+        if i < 0:
+            return referenced if entry_valid else 0
+        return 0 if kind[i] == "sync" else l_in[i] | refs[i]
 
     def d_out(i):
-        return 0 if i < 0 or kind[i] == "sync" else d_in[i] | (writes[i] & flushable)
+        if i < 0 or kind[i] == "sync":
+            return 0
+        return (d_in[i] | (writes[i] & flushable)) & ~(line_wt[i] & flushable)
     work = list(range(n - 1, -1, -1))
     inq = [True] * n
     while work:
@@ -1366,7 +1422,7 @@ def _cache_regs(body: list[str], wt_mask: int = _RC_WT_MASK,
         pre = refs[i] & ~l_in[i]
         if pre:
             out_lines.append(f"{ind}{_rc_reload(pre)}")
-        wt = _rc_flush(writes[i] & wt_mask)
+        wt = _rc_flush(line_wt[i])
         text = _RC_REF_RE.sub(rename, line)
         if gotos[i]:
             def _goto(m, i=i, wt=wt):
@@ -1375,7 +1431,7 @@ def _cache_regs(body: list[str], wt_mask: int = _RC_WT_MASK,
                 return f"{{ {r} goto {m.group(1)}; }}" if r else m.group(0)
             text = _RC_GOTO_RE.sub(_goto, text)
         if has_ret[i]:
-            r = (wt + " " + _rc_flush((d_in[i] | writes[i]) & flushable)).strip()
+            r = (wt + " " + _rc_flush((d_in[i] | writes[i]) & flushable & ~line_wt[i])).strip()
             if r:
                 text = _RC_RETURN_RE.sub(lambda m, r=r: f"{{ {r} return; }}", text)
         out_lines.append(text)
@@ -1396,8 +1452,15 @@ def _cache_regs(body: list[str], wt_mask: int = _RC_WT_MASK,
 #       clear vm_store_inline_ok, so vm_st_span is 0 while either can be set).
 #       Implies the PPU_LEAN_STORES header (const runtime words).
 #   vx  the VMX helpers (ppu_vmx.h) always inline.
+#   wb  (with --cache-regs) the register-cached lift WRITES BACK every slot:
+#       GPRs, FPRs, CR, XER and CTR live in C locals and reach ctx only before a
+#       statement that hands ctx out (calls, indirect calls, HLE, syscalls, the
+#       trampoline drain, helpers and hooks taking ctx) and before every return
+#       / trampoline hand-off. See _cg_pass_wb. Hooks that call into the
+#       runtime with ctx must be in the body BEFORE this pass runs
+#       (ppu_regpass.py runs the pass after the hooks).
 # ---------------------------------------------------------------------------
-CG_OPTS = ("st", "vx")
+CG_OPTS = ("st", "vx", "wb")
 CG_HEADER_EXTRA = """
 /* ---- codegen options (ppu_lifter.py --cg; host\\codegen) ---- */
 #if defined(PPU_CG_ST) && !defined(PPU_NO_INLINE_STORES) && !defined(PPU_VM_INL_CHECKS)
@@ -1453,11 +1516,21 @@ def _cg_source_defines(cg) -> list[str]:
 # is exact at every call, return and hand-off (all the callee, caller, runtime
 # and ABI see); in between, only this function's locals hold the registers.
 # Dead CR/XER (carry) updates inside a function fall away in the compiler.
+# The locals' declarations load every slot from ctx at entry, so they count
+# as valid there (entry_valid): no second load of a register before its first
+# use (with write-through, a guest store in between made the compiler reload).
 _RC_ALL_MASK = (1 << 67) - 1
 
 
 def _cg_pass_wb(body: list[str]) -> list[str]:
-    return _cache_regs(body, wt_mask=0, flush_mask=_RC_ALL_MASK)
+    return _cache_regs(body, wt_mask=0, flush_mask=_RC_ALL_MASK, entry_valid=True,
+                       last_write=_CG_WB_LAST_WRITE)
+
+
+# --cg wb stores a slot right after its last write before ctx is handed out
+# (_cache_regs last_write). PPU_CG_WB_PURE=1 in the environment: the pure
+# write-back (every store waits for the call / return), for A/B measurements.
+_CG_WB_LAST_WRITE = os.environ.get("PPU_CG_WB_PURE", "") != "1"
 
 # ---------------------------------------------------------------------------
 # Lean stores (--lean-stores, an emission post-pass after --cache-regs)
@@ -4798,7 +4871,10 @@ class PPULifter:
                 lines.append(f"        /* missing continuation 0x{func.fallthrough_to:08X}: halt */ return;")
 
         if getattr(self, "cache_regs", False):
-            lines[head:] = _cache_regs(lines[head:])
+            if "wb" in (getattr(self, "cg", None) or ()):
+                lines[head:] = _cg_pass_wb(lines[head:])
+            else:
+                lines[head:] = _cache_regs(lines[head:])
         if getattr(self, "lean_stores", False):
             lines[head:] = _lean_stores(lines[head:])
         lines.append("}")
@@ -5605,7 +5681,10 @@ def main() -> None:
     parser.add_argument("--cg", default="",
                         help="Comma list of codegen options (CG_OPTS; host\\codegen): "
                              "st = guest stores always inline with the lean check, "
-                             "vx = VMX helpers always inline. Empty: the classic output.")
+                             "vx = VMX helpers always inline, "
+                             "wb = with --cache-regs, every cached register written back "
+                             "to ctx only where ctx is handed out or the function returns "
+                             "(_cg_pass_wb). Empty: the classic output.")
     parser.add_argument("--weak", action="store_true",
                         help="Emit lifted function definitions as weak symbols "
                              "so a port's idiomatic overrides (strong symbols "
@@ -6064,6 +6143,8 @@ def main() -> None:
     for _o in lifter.cg:
         if _o not in CG_OPTS:
             parser.error(f"--cg: unknown option {_o} (known: {', '.join(CG_OPTS)})")
+    if "wb" in lifter.cg and not args.cache_regs:
+        parser.error("--cg wb needs --cache-regs")
     # A single-module executable keeps r2 (TOC) constant, so an `ld r2, N(r1)` TOC
     # restore can be lowered to this literal instead of a stack read (the recomp has
     # no glink stub writing the save slot, so the stack read returns garbage -> r2

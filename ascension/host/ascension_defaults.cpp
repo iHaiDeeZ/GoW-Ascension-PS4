@@ -210,20 +210,24 @@ struct AscensionDefaults {
         // memory keep it). Heavy fight 2026-10-30: walker -2.9% a draw, 28.9 vs
         // 28.2 fps (EXPERIMENTS row 50).
         set_default("LD_BLIT_GUEST_SKIP", "1");
-        // Native EDGE job front end (host/spu/wip/hle, 2026-10-31): module 218's
-        // jobs run as block-merged host code calling the natives directly; exact on
-        // 2,840 recorded jobs, heavy fight about -4% frame time (in-run A/B).
-        set_default("EDGE_HLE", "1");
-        // EDGE geometry jobs on all six SPUs (host/spu/wip/edge6, 2026-10-31): SPUs
-        // 4-5 get their own output rings and labels in an extra 8 MB IO region (the
-        // title only built them for SPUs 0-3, which froze it on the laptop). Heavy
-        // fight +1.2 fps in-run on top of the front end (+3 on 0.1.2); no freeze in
-        // 16 boots. EDGE6=0: geometry on SPUs 0-3 as the title set it up.
-        set_default("EDGE6", "1");
-        // The WWS policy module's in-job interrupt as host code (host/spu/wip/pm_v1,
-        // 2026-10-31): exact on 2,840 recorded jobs, EDGE time -1.4% in-run, 4 clean
-        // fight runs. EDGE_PM=0: the lifted/interpreted vector as before.
-        set_default("EDGE_PM", "1");
+        // Native EDGE job front end (host/spu/edge_hle.h, edge_hle_merged.c made by
+        // tools/edge_hle_gen.py): module 218's functions with their lifted pieces
+        // merged, the drain's round trips left out (the same writes, channel
+        // operations and interrupt points as the lift). The upstream PC port had it
+        // on (its own host/spu/wip/hle, never published: heavy fight about -4% frame
+        // time); this one is new on the PS5 and off until it is checked on the console
+        // (EDGE_HLE_CHECK) and measured (EDGE_HLE_AB). EDGE_HLE=1 turns it on.
+        set_default("EDGE_HLE", "0");
+        // EDGE geometry jobs on all six SPUs (host/spu/edge6.c): SPUs 4-5 get their
+        // own output rings, ring lines and labels in the region 0x2E000000 (16 MB,
+        // mapped at IO 0x10000000); the title built them for SPUs 0-3 only. The
+        // upstream PC port had it on (+1.2 fps in a heavy fight); this one is new on
+        // the PS5 and off until measured (EDGE6_AB). EDGE6=1 turns it on.
+        set_default("EDGE6", "0");
+        // The WWS policy module's in-job interrupt as host code: the upstream PC
+        // port's (host/spu/wip/pm_v1) was never published and nothing here reads
+        // EDGE_PM yet (rsx_live_draw.c's EDGE_PM_AB window has no native to switch).
+        set_default("EDGE_PM", "0");
         // Lock-line lock as 64 stripes by line (runtime/spu/spu_coherency.c,
         // 2026-10-31): stress test 0 violations, 6 clean soak runs, heavy-fight SPU
         // time -1.5..-2.8% in-run. SPU_LL_STRIPE=0: the single global lock.
@@ -433,13 +437,16 @@ extern "C" const char* const spu_title_nolift = nullptr;
 extern "C" int spu_fnrec_replay_main(void);
 extern "C" int ascension_patch_list_main(void);   // PS3_PATCH_LIST=1 (host/ascension_patches.cpp)
 extern "C" uint32_t ppu_hle_inject_base;   // ps3kit libs/video/cellGcmSys.c (vm.h VM_HLE_INJECT_BASE)
+extern "C" void edge_hle_install(void);    // host/spu/edge_hle.c: EDGE_HLE's stubs, before any SPU code runs
 extern "C" int ascension_pre_main(void)
 {
+    edge_hle_install();
     // The runtime's GCM label / control / offset-table window (0x8000 bytes) sat at 0x20000000, right above the
     // title's mmapper heap (0x11000000 up): a tester's session mapped 0x1E200000..0x20100000 after ~12 min, the
     // title's own data landed on the labels and the walker waited forever on label 0x10 (picture frozen, sound on;
-    // "iooffset == -1" just before; tester log 2026-11-11). Moved past the EDGE6 rings (0x2E000000, 8 MB) and below
-    // the raw-SPU windows (0x30000000). PS3_INJECT_BASE=<hex>: another place (20000000 = the old one).
+    // "iooffset == -1" just before; tester log 2026-11-11). Moved past the EDGE6 rings (0x2E000000, up to 16 MB,
+    // host/spu/edge6.c) and below the raw-SPU windows (0x30000000). PS3_INJECT_BASE=<hex>: another place (20000000 =
+    // the old one; a window inside EDGE6's region turns EDGE6 off).
     { const char* e = getenv("PS3_INJECT_BASE");
       const uint32_t b = e && *e ? (uint32_t)strtoul(e, nullptr, 16) & ~0xFFFFu : 0x2F000000u;
       if (b) ppu_hle_inject_base = b;

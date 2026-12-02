@@ -226,6 +226,27 @@ static inline int spu_dma_lines_reserved(uint32_t a0, uint32_t a1)
     for (uint32_t b = b0 + 1; b < b1; b++) if (g_spu_coh_bitmap[b]) return 1;
     return (g_spu_coh_bitmap[b1] & m1) != 0;
 }
+#if defined(__SSE2__) || defined(_M_X64)
+/* Longer transfers in 64-byte steps of 16-byte moves. The PS4's C library (musl) copies
+ * with rep movsq, slow to start and about 8 bytes a cycle on the Jaguar; this loop does a
+ * load and a store of 16 bytes a cycle (RPCS3 copies DMA with its own moves too). LS and
+ * main memory never overlap. The tail below 64 bytes in quadwords, any odd end bytewise. */
+static inline __attribute__((noinline)) void spu_dma_copy_long(uint8_t* d, const uint8_t* s, uint32_t n)
+{
+    uint32_t o = 0;
+    for (; o + 64u <= n; o += 64u) {
+        const __m128i v0 = _mm_loadu_si128((const __m128i*)(s + o)), v1 = _mm_loadu_si128((const __m128i*)(s + o + 16u));
+        const __m128i v2 = _mm_loadu_si128((const __m128i*)(s + o + 32u)), v3 = _mm_loadu_si128((const __m128i*)(s + o + 48u));
+        _mm_storeu_si128((__m128i*)(d + o), v0);
+        _mm_storeu_si128((__m128i*)(d + o + 16u), v1);
+        _mm_storeu_si128((__m128i*)(d + o + 32u), v2);
+        _mm_storeu_si128((__m128i*)(d + o + 48u), v3);
+    }
+    for (; o + 16u <= n; o += 16u)
+        _mm_storeu_si128((__m128i*)(d + o), _mm_loadu_si128((const __m128i*)(s + o)));
+    if (o < n) memcpy(d + o, s + o, n - o);
+}
+#endif
 static inline void spu_dma_copy(uint8_t* d, const uint8_t* s, uint32_t n)
 {
 #if defined(__SSE2__) || defined(_M_X64)
@@ -234,6 +255,7 @@ static inline void spu_dma_copy(uint8_t* d, const uint8_t* s, uint32_t n)
             _mm_storeu_si128((__m128i*)(d + o), _mm_loadu_si128((const __m128i*)(s + o)));
         return;
     }
+    if (n > 256u && spu_dma_fast()) { spu_dma_copy_long(d, s, n); return; }
 #endif
     memcpy(d, s, n);
 }
@@ -735,7 +757,21 @@ static inline int mfc_do_transfer_real(spu_context* spu, uint32_t lsa, uint64_t 
               }
           } }
         /* GET: main memory -> local store */
-        spu_dma_copy(ls_ptr, ea_ptr, size);
+        /* v00.34, SPU_FRAG_FUSE (spu_channels.c spu_dma_copy_scan8; default on with SPU_FRAG_SCAN8): a GET the
+         * fragment scan will read (0x200..0x4000 bytes) is copied with the scan's prefilter on the same registers.
+         * Not with SPU_PUT_MERGE armed (its note may touch the local store before the scan runs), nor with
+         * SPU_DMA_FAST=0 (plain memcpy copies, as before). */
+        { extern int g_spu_frag_fuse; extern int spu_frag_fuse_init(void);
+          extern int spu_frag_fuse_ready(const spu_context*);
+          extern void spu_dma_copy_scan8(spu_context*, uint8_t*, const uint8_t*, uint32_t);
+          int fuse = 0;
+          if (size >= 0x200u && size <= 0x4000u) {
+              fuse = g_spu_frag_fuse;
+              if (__builtin_expect(fuse < 0, 0)) fuse = spu_frag_fuse_init();
+              fuse = fuse && !g_spu_merge_span && spu_dma_fast() && spu_frag_fuse_ready(spu);
+          }
+          if (fuse) spu_dma_copy_scan8(spu, ls_ptr, ea_ptr, size);
+          else { spu->frag_mask_ls = 0; spu_dma_copy(ls_ptr, ea_ptr, size); } }
         if (__builtin_expect(g_spu_merge_span != 0, 0) && spu_merge_in((uint32_t)ea, size))   /* SPU_PUT_MERGE */
             spu_merge_note_get(spu, lsa, (uint32_t)ea, size, ls_ptr);
         /* SPU_WTRACE: reads of the traced range too ('G'), so a write history
@@ -944,7 +980,7 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
             g_occl_rdiag_fn((uint32_t)ea, size, 4, spu->image_id, __builtin_bswap32(w));
         }
     }
-    const spu_iojrn_ops* j = t_spu_iojrn;
+    const spu_iojrn_ops* j = SPU_IOJRN();
     if (__builtin_expect(j != 0, 0))
         return j->dma(spu, lsa, ea, size, cmd, mfc_do_transfer_real_ool);
     return mfc_do_transfer_real(spu, lsa, ea, size, cmd);
@@ -1183,9 +1219,14 @@ static inline int mfc_submit(mfc_engine* mfc, spu_context* spu, uint32_t cmd)
     uint32_t size = spu->mfc_size;
     uint32_t tag  = spu->mfc_tag & 0x1F;
     int rc = 0;
-    /* The last commands this SPU issued, for SPU_LLAR0_TRAP (spu_channels.c). */
-    { extern void spu_dmaring_note(const spu_context*, uint32_t, uint32_t, uint64_t, uint32_t, uint32_t);
-      spu_dmaring_note(spu, cmd, lsa, ea, size, tag); }
+    /* The last commands this SPU issued, for SPU_LLAR0_TRAP (spu_channels.c). v00.34: only while that trap can read
+     * them (SPU_DMARING=1: always, as before); seven stores and two dependent loads (ctx->hot->ch) on every MFC
+     * command otherwise, ~0.15% of all samples on the PS5. */
+    { extern int g_spu_dmaring_on; extern int spu_dmaring_init(void);
+      extern void spu_dmaring_note(const spu_context*, uint32_t, uint32_t, uint64_t, uint32_t, uint32_t);
+      const int ring_on = g_spu_dmaring_on;
+      if (__builtin_expect(ring_on != 0, 0) && (ring_on > 0 || spu_dmaring_init()))
+          spu_dmaring_note(spu, cmd, lsa, ea, size, tag); }
 
     /* SPU_WATCHEA=<hex guest addr>: report every DMA whose destination range
      * covers one word, with the SPU id, its pc and the value the word holds
@@ -1482,13 +1523,39 @@ static inline int mfc_submit(mfc_engine* mfc, spu_context* spu, uint32_t cmd)
      * pages on demand the counter never advanced and a spinning job simply hung
      * the chain walker instead. Count repeats whether or not the transfer
      * succeeds, and halt at a known pc rather than hanging silently. */
+    /* v00.34, SPU_DMA_REPEAT_CTX (default on; =0: the one global run below, as before). The global run's three
+     * words shared a cache line with s_limit, and every MFC command of all six SPU threads wrote them: the line
+     * moved between cores on almost every command (mfc_channel_write's hottest bucket, the s_limit load, ~0.6% of
+     * all samples, plus the stores). Now each context counts its own run, and every thread counts its commands
+     * on a line of its own (spu_dma_act_slot). When a context's run reaches the limit, the check
+     * (spu_dma_rep_ctx_window, out of line) snapshots every thread's count, and once the run has gone `limit`
+     * further, halts only if no other command was issued anywhere in between: then the global run was at least
+     * limit + 1 long and the old counter would have halted too. So it halts in a subset of the cases the global
+     * counter did (a wedged SPU with the others idle, as before; it halts limit transfers later), never in one it
+     * did not; two SPUs repeating the same transfer together no longer add up. */
     { static uint32_t s_last_ea, s_last_lsa, s_rep;
       static uint32_t s_limit = 0;
       if (!s_limit) { const char* e = getenv("SPU_DMA_REPEAT_LIMIT");
                       s_limit = e ? (uint32_t)strtoul(e, 0, 0) : 256u; }
-      if ((uint32_t)ea == s_last_ea && lsa == s_last_lsa) {
-          if (++s_rep >= s_limit) {
-              s_rep = 0;   /* re-arm: the chain may run this job again */
+      extern int g_spu_dma_rep_ctx; extern int spu_dma_rep_ctx_init(void);
+      extern unsigned long* spu_dma_act_slot(spu_context*);
+      extern int spu_dma_rep_ctx_window(spu_context*, uint32_t);
+      int rep_ctx = g_spu_dma_rep_ctx;
+      if (__builtin_expect(rep_ctx < 0, 0)) rep_ctx = spu_dma_rep_ctx_init();
+      int rep_hit = 0;
+      if (__builtin_expect(rep_ctx > 0 && s_limit != 0, 1)) {
+          spu_hot_tls* const rep_h = spu_hot_of(spu);
+          unsigned long* rep_act = rep_h ? (unsigned long*)rep_h->dma_act : 0;
+          if (__builtin_expect(rep_act == 0, 0)) rep_act = spu_dma_act_slot(spu);
+          __atomic_store_n(rep_act, __atomic_load_n(rep_act, __ATOMIC_RELAXED) + 1ul, __ATOMIC_RELAXED);
+          if ((uint32_t)ea == spu->dma_rep_ea && lsa == spu->dma_rep_lsa) {
+              if (__builtin_expect(++spu->dma_rep_n >= s_limit, 0)) rep_hit = spu_dma_rep_ctx_window(spu, s_limit);
+          } else { spu->dma_rep_ea = (uint32_t)ea; spu->dma_rep_lsa = lsa; spu->dma_rep_n = 0; }
+      } else if ((uint32_t)ea == s_last_ea && lsa == s_last_lsa) {
+          if (++s_rep >= s_limit) { s_rep = 0; rep_hit = 1; }   /* re-arm: the chain may run this job again */
+      } else { s_last_ea = (uint32_t)ea; s_last_lsa = lsa; s_rep = 0; }
+      if (__builtin_expect(rep_hit, 0)) {
+          {
               /* Merge 0.1.17a + floor fix: NOT a read of a GCM label (cellGcmGetLabelAddress: 256 labels, 16 bytes
                * apart, at VM_HLE_INJECT_BASE). The RSX writes those from the FIFO, so a job polling one is waiting
                * for the RSX thread, not wedged: the same transfer CAN return a new value. Whenever that thread
@@ -1515,7 +1582,7 @@ static inline int mfc_submit(mfc_engine* mfc, spu_context* spu, uint32_t cmd)
               spu_halt(spu);
               }
           }
-      } else { s_last_ea = (uint32_t)ea; s_last_lsa = lsa; s_rep = 0; } }
+      } }
 
     /* Mark tag as in-progress */
     mfc->tag_completed &= ~(1u << tag);

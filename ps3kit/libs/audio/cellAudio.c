@@ -235,6 +235,9 @@ static double audio_now_ms(void)
     if (!f.QuadPart) QueryPerformanceFrequency(&f);
     QueryPerformanceCounter(&c);
     return (double)c.QuadPart * 1000.0 / (double)f.QuadPart;
+#elif defined(__PROSPERO__)
+    extern unsigned long long ps3_mono_ns(void);   /* the TSC (win32_compat.h ps3__mono_ns): clock_gettime is a 0.9 us system call on the PS5 (win32_compat.c) */
+    return (double)ps3_mono_ns() / 1e6;
 #else
     struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
     return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
@@ -344,6 +347,9 @@ static u64 audio_qpc_us(void)
 #ifdef _WIN32
     LARGE_INTEGER f, c; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&c);
     return (u64)(c.QuadPart / f.QuadPart) * 1000000ULL + (u64)(c.QuadPart % f.QuadPart) * 1000000ULL / (u64)f.QuadPart;
+#elif defined(__PROSPERO__)
+    extern unsigned long long ps3_mono_ns(void);   /* the TSC (win32_compat.h ps3__mono_ns): clock_gettime is a 0.9 us system call on the PS5 (win32_compat.c) */
+    return (u64)(ps3_mono_ns() / 1000ULL);
 #else
     struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
     return (u64)ts.tv_sec * 1000000ULL + (u64)ts.tv_nsec / 1000ULL;
@@ -448,6 +454,9 @@ static u32 audio_backend_queued_samples(void)
 #if AUDIO_BACKEND_PS4
   #include <orbis/AudioOut.h>
   #include "ps4_kit.h"
+  #if defined(__PROSPERO__)
+    #include <pthread_np.h>   /* pthread_set_name_np (FreeBSD's header; the PS4's libc has it in pthread.h) */
+  #endif
 #endif
 
 #define AUDIO_RING_FRAMES (CELL_AUDIO_BLOCK_SAMPLES * 16)   /* 85 ms at 48 kHz */

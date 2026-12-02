@@ -936,6 +936,8 @@ static unsigned long long pad_now_ms(void)
 {
 #ifdef _WIN32
     return (unsigned long long)GetTickCount64();
+#elif defined(__PROSPERO__)
+    return ps3__mono_ns() / 1000000ull;   /* the TSC (win32_compat.h ps3__mono_ns): clock_gettime is a 0.9 us system call on the PS5 */
 #else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);

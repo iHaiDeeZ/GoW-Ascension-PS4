@@ -144,7 +144,7 @@ int ppu_vram_shrink_check(ppu_context* ctx)
             ctx->gpr[3] = inst; ctx->gpr[4] = tex;
             ctx->lr = 0x00370FC0;
             func_0036F2D0(ctx);
-            while (g_trampoline_fn) { void (*tf)(void*) = g_trampoline_fn; g_trampoline_fn = 0; tf((void*)ctx); }
+            while (PPU_TRAMP(ctx)) { void (*tf)(void*) = PPU_TRAMP(ctx); PPU_TRAMP(ctx) = 0; tf((void*)ctx); }
         }
         ctx->lr = lr; ctx->cr = cr; ctx->ctr = ctr; ctx->xer = xer;
         ctx->gpr[2] = r2; ctx->gpr[3] = r3; ctx->gpr[4] = r4; ctx->gpr[5] = r5;

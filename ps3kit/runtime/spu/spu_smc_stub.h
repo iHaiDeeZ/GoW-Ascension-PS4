@@ -28,14 +28,36 @@
 #include <tmmintrin.h>
 #endif
 
+/* v00.35, SPU_SMC_STUB_CACHE (default on with SPU_SMC_STUB_FAST; =0: off): the job manager writes the same stub at
+ * the same place before nearly every call, and the decode below (a word at a time: ~0.3% of all samples on the PS5
+ * in v00.34, with the self-write check) found the same block each time. A caller may keep the last block it ran: its
+ * address, its bytes and what the decode made of them. When the bytes at that address are those bytes again, the
+ * decode and its checks would give the same answer (they read nothing else), so it is reused; the transfers and
+ * the branch run as always. */
+typedef struct spu_smc_stub_plan {
+    uint32_t valid, pc0, n, w;   /* the block [pc0, pc0 + 4 * (n + 1)): n transfers, then its bi w */
+    uint8_t  raw[4u * 257u];     /* its bytes as they were decoded */
+    uint32_t ins[256];
+} spu_smc_stub_plan;
+static int s_spu_smc_stub_cache = -1;
 static int spu_smc_stub_fast_on(void)
 {
     static int on = -1;
     if (on < 0) {
         const char* e = getenv("SPU_SMC_STUB_FAST");
+        const char* c = getenv("SPU_SMC_STUB_CACHE");
+        s_spu_smc_stub_cache = !(c && c[0] == '0');
         on = !(e && e[0] == '0') && !getenv("SPU_ITRACE_MOD") && !getenv("SPU_PCWATCH");
     }
     return on;
+}
+/* n bytes (a multiple of 4) at a and b the same. */
+static inline int spu_smc_stub_same(const uint8_t* a, const uint8_t* b, uint32_t n)
+{
+    uint32_t o = 0;
+    for (; o + 8u <= n; o += 8u) { uint64_t x, y; memcpy(&x, a + o, 8); memcpy(&y, b + o, 8); if (x != y) return 0; }
+    for (; o < n; o += 4u) { uint32_t x, y; memcpy(&x, a + o, 4); memcpy(&y, b + o, 4); if (x != y) return 0; }
+    return 1;
 }
 
 static inline uint32_t spu_smc_stub_word(const spu_context* ctx, uint32_t a)
@@ -46,19 +68,25 @@ static inline uint32_t spu_smc_stub_word(const spu_context* ctx, uint32_t a)
 }
 
 /* 1: the block ran and ended in its branch (ctx->pc, g_spu_trampoline_fn set
- * as the microstep's bi sets them); 0: not this shape, nothing changed. */
-static int spu_smc_stub_fast(spu_context* ctx)
+ * as the microstep's bi sets them); 0: not this shape, nothing changed.
+ * P (SPU_SMC_STUB_CACHE): the caller's kept block, or NULL. */
+static int spu_smc_stub_fast_p(spu_context* ctx, spu_smc_stub_plan* P)
 {
     const uint32_t pc0 = ctx->pc & SPU_LS_MASK & ~3u;
-    uint32_t ins[256];
+    uint32_t ins_local[256];
+    const uint32_t* ins = ins_local;
     uint32_t p = pc0, n = 0, w, stores = 0;
+    if (P && P->valid && P->pc0 == pc0 && spu_smc_stub_same(ctx->ls + pc0, P->raw, 4u * (P->n + 1u))) {
+        ins = P->ins; n = P->n; w = P->w;      /* the decode's answer for these bytes (it held then) */
+        goto run;
+    }
     for (;;) {
         if (p > SPU_LS_SIZE - 4u) return 0;
         w = spu_smc_stub_word(ctx, p);
         const uint32_t op9 = w >> 23;
         if (op9 != 0x041u && op9 != 0x061u) break;            /* stqa / lqa */
         if (n == 256u) return 0;
-        ins[n++] = w;
+        ins_local[n++] = w;
         stores |= op9 == 0x041u;
         p += 4u;
     }
@@ -70,7 +98,14 @@ static int spu_smc_stub_fast(spu_context* ctx)
             const uint32_t a = (((ins[k] >> 7) & 0xFFFFu) << 2) & SPU_LS_MASK & ~15u;
             if (a < end && pc0 < a + 16u) return 0;          /* it writes its own words */
         }
-    /* No store lands in the block, so these are the words the step loop
+    if (P) {   /* SPU_SMC_STUB_CACHE: keep it (its bytes are still the ones decoded: nothing ran yet) */
+        P->valid = 0;
+        P->pc0 = pc0; P->n = n; P->w = w;
+        memcpy(P->raw, ctx->ls + pc0, 4u * (n + 1u));
+        memcpy(P->ins, ins_local, 4u * n);
+        P->valid = 1;
+    }
+run:    /* No store lands in the block, so these are the words the step loop
      * would read, in its order. */
 #if defined(__SSSE3__) && !defined(SPU_LS_NO_HOOKS)
     /* With no LS probe or watch armed (all three gates read and 0) the LS
@@ -106,5 +141,6 @@ static int spu_smc_stub_fast(spu_context* ctx)
     g_spu_trampoline_fn = spu_indirect_branch;
     return 1;
 }
+static inline int spu_smc_stub_fast(spu_context* ctx) { return spu_smc_stub_fast_p(ctx, 0); }
 
 #endif /* SPU_SMC_STUB_H */

@@ -193,12 +193,78 @@ static void obj_changed_locked(ps3_obj* o)
     if (s_multi_waiters) pthread_cond_broadcast(&s_multi);
 }
 
-static unsigned long long mono_ns(void)
+#if defined(__PROSPERO__)
+/* The PS5's user-space clock (win32_compat.h ps3__mono_ns): the system's TSC rate, checked against CLOCK_MONOTONIC
+ * over 20 ms at startup, anchored to CLOCK_MONOTONIC. PS5_FAST_CLOCK=0 (env.txt) goes back to clock_gettime. */
+unsigned long long ps3__tsc_mult, ps3__tsc_base, ps3__tsc_ns_base;
+static unsigned long long s_tsc_hz_os, s_tsc_hz_measured, s_tsc_hz_used;
+static double s_cgt_ns, s_rdtsc_ns;
+extern uint64_t sceKernelGetTscFrequency(void);
+static unsigned long long kernel_mono_ns(void)
 {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (unsigned long long)ts.tv_sec * 1000000000ull + (unsigned long long)ts.tv_nsec;
 }
+void ps3_fast_clock_set(int on)
+{
+    if (!on || !s_tsc_hz_used) { __atomic_store_n(&ps3__tsc_mult, 0ull, __ATOMIC_RELEASE); return; }
+    __atomic_store_n(&ps3__tsc_mult, 0ull, __ATOMIC_RELEASE);
+    const unsigned long long a = kernel_mono_ns();
+    const unsigned long long c = __builtin_ia32_rdtsc();
+    const unsigned long long b = kernel_mono_ns();
+    ps3__tsc_base = c;
+    ps3__tsc_ns_base = a + (b - a) / 2;
+    __atomic_store_n(&ps3__tsc_mult,
+                     (unsigned long long)((((unsigned __int128)1000000000ull) << 32) / s_tsc_hz_used), __ATOMIC_RELEASE);
+}
+void ps3_fast_clock_report(char* out, size_t size)
+{
+    snprintf(out, size, "%s (TSC %.3f MHz by the system, %.3f MHz measured, %.3f MHz used); one clock_gettime %.0f ns, "
+             "one rdtsc %.0f ns", __atomic_load_n(&ps3__tsc_mult, __ATOMIC_RELAXED) ? "the TSC in user space"
+             : "clock_gettime (PS5_FAST_CLOCK=0 or no TSC rate)", s_tsc_hz_os / 1e6, s_tsc_hz_measured / 1e6,
+             s_tsc_hz_used / 1e6, s_cgt_ns, s_rdtsc_ns);
+}
+__attribute__((constructor(102))) static void ps3__fast_clock_init(void)
+{
+    s_tsc_hz_os = sceKernelGetTscFrequency();
+    unsigned long long c0 = __builtin_ia32_rdtsc();
+    for (int i = 0; i < 200; i++) (void)kernel_mono_ns();
+    unsigned long long c1 = __builtin_ia32_rdtsc();
+    volatile unsigned long long sink = 0;
+    for (int i = 0; i < 200; i++) sink += __builtin_ia32_rdtsc();
+    const unsigned long long c2 = __builtin_ia32_rdtsc();
+    (void)sink;
+    /* the TSC's rate against CLOCK_MONOTONIC over 20 ms */
+    const unsigned long long k0 = kernel_mono_ns(), t0 = __builtin_ia32_rdtsc();
+    struct timespec d = { 0, 20000000L };
+    while (nanosleep(&d, &d) != 0 && errno == EINTR) { }
+    const unsigned long long k1 = kernel_mono_ns(), t1 = __builtin_ia32_rdtsc();
+    if (k1 > k0) s_tsc_hz_measured = (unsigned long long)((double)(t1 - t0) * 1e9 / (double)(k1 - k0));
+    const unsigned long long os = s_tsc_hz_os, me = s_tsc_hz_measured;
+    s_tsc_hz_used = os && me && (os > me ? os - me : me - os) < os / 500 ? os : me;
+    const double hz = s_tsc_hz_used ? (double)s_tsc_hz_used : 1e9;
+    s_cgt_ns = (double)(c1 - c0) * 1e9 / hz / 200.0;
+    s_rdtsc_ns = (double)(c2 - c1) * 1e9 / hz / 200.0;
+    const char* e = getenv("PS5_FAST_CLOCK");
+    ps3_fast_clock_set(!(e && e[0] == '0'));
+}
+#endif
+
+static unsigned long long mono_ns(void)
+{
+#if defined(__PROSPERO__)
+    /* the TSC (win32_compat.h ps3__mono_ns): clock_gettime is a 0.9 us system call on the PS5. Deadlines and "now" both come from here; the kernel wait gets a
+     * CLOCK_REALTIME time made from the remainder (wait_until_locked), so the two clocks never mix. */
+    return ps3__mono_ns();
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (unsigned long long)ts.tv_sec * 1000000000ull + (unsigned long long)ts.tv_nsec;
+#endif
+}
+/* The same clock for files that do not include win32_compat.h (cellAudio.c). */
+unsigned long long ps3_mono_ns(void) { return ps3__mono_ns(); }
 
 /* Now, in FILETIME units: 100 ns since 1601, which is what GetThreadTimes
  * reports its creation and exit stamps in. */
@@ -1304,10 +1370,32 @@ BOOL GetProcessTimes(HANDLE process, FILETIME* creation, FILETIME* exit,
     return TRUE;
 }
 
+#if defined(__PROSPERO__)
+/* The PS5 (its build defines __ORBIS__ too): the title's cores, as its threads' affinity mask has them;
+ * sysconf counts the console's. */
+extern int scePthreadGetaffinity(void* thread, uint64_t* mask);
+extern void* scePthreadSelf(void);
+static long ps5_title_cores(void)
+{
+    static long s_n;
+    if (!s_n) {
+        uint64_t mask = 0;
+        long n = 0;
+        if (scePthreadGetaffinity(scePthreadSelf(), &mask) == 0) n = (long)__builtin_popcountll(mask);
+        if (n < 1) n = sysconf(_SC_NPROCESSORS_ONLN);
+        if (n < 1) n = 7;
+        s_n = n;
+    }
+    return s_n;
+}
+#endif
+
 BOOL GetProcessAffinityMask(HANDLE process, DWORD_PTR* process_mask, DWORD_PTR* system_mask)
 {
     (void)process;
-#if defined(__ORBIS__)
+#if defined(__PROSPERO__)
+    long n = ps5_title_cores();
+#elif defined(__ORBIS__)
     /* sysconf(_SC_NPROCESSORS_ONLN) answers -1 on the PS4; an app has cores 0-6. */
     long n = 7;
 #else
@@ -1649,7 +1737,11 @@ void GetSystemInfo(SYSTEM_INFO* si)
 {
     if (!si) return;
     memset(si, 0, sizeof *si);
+#if defined(__PROSPERO__)
+    long n = ps5_title_cores();
+#else
     long n = sysconf(_SC_NPROCESSORS_ONLN);
+#endif
     if (n < 1) n = 1;
     si->dwPageSize              = (DWORD)page_size();
     si->dwAllocationGranularity = si->dwPageSize;

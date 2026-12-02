@@ -399,23 +399,154 @@ static DWORD WINAPI ll_dumper(void* p)
 }
 #else
 #include <stdatomic.h>
+#include <sched.h>
 volatile long long g_ll_reg_add, g_ll_reg_del;
-static COH_ALIGN64 atomic_flag g_lockline = ATOMIC_FLAG_INIT;
-void spu_lockline_lock(void)   { while (atomic_flag_test_and_set_explicit(&g_lockline, memory_order_acquire)) { } }
-void spu_lockline_unlock(void) { atomic_flag_clear_explicit(&g_lockline, memory_order_release); }
-/* SPU_LL_STRIPE is Windows-only: everything here is the one lock. */
-volatile int g_spu_ll_mode = 0;
-void spu_lockline_lock_ea(uint32_t ea)   { (void)ea; spu_lockline_lock(); }
-void spu_lockline_unlock_ea(uint32_t ea) { (void)ea; spu_lockline_unlock(); }
-void spu_lockline_lock_range(uint32_t ea, uint32_t n)   { (void)ea; (void)n; spu_lockline_lock(); }
-void spu_lockline_unlock_range(uint32_t ea, uint32_t n) { (void)ea; (void)n; spu_lockline_unlock(); }
-void spu_coh_unlock_tok(uint64_t held) { (void)held; spu_lockline_unlock(); }
-int  spu_ll_striped(void) { return 0; }
-void spu_ll_set_mode(int m) { (void)m; }
-static int ll_all_held(void) { return 1; }
-/* SPU_LL_STATS is MSVC-only too; the loader still reads both. */
+/* SPU_LL_STATS is MSVC-only; the loader still reads both. */
 int g_spu_ll_stats = 0;
 __thread uint32_t g_spu_ll_hint;
+#define _ReturnAddress() __builtin_return_address(0)
+static inline void ll_cpu_pause(void)
+{
+#if defined(__x86_64__) || defined(_M_X64)
+    __builtin_ia32_pause();
+#endif
+}
+/* v00.26 (the PS5): test-and-test-and-set with pause, on a cache line of its own, as the Windows lock does. It was a
+ * bare exchange loop: every waiter wrote the line on every try, and the line also held g_spu_ll_mode and
+ * g_spu_ll_stats, which spu_coh_reserve reads (~1.8% of all samples at the user's save were this lock). After a long
+ * wait the waiter yields its core. Same critical sections, same acquire/release order. */
+static COH_ALIGN64 struct { volatile int v; char pad[60]; } s_lockline;
+static inline void ll_g_lock(uintptr_t ra)   /* the one lock (SPU_LL_STRIPE=0: as before) */
+{
+    (void)ra;
+    unsigned spins = 0;
+    while (__atomic_exchange_n(&s_lockline.v, 1, __ATOMIC_ACQUIRE)) {
+        do {
+            ll_cpu_pause();
+            if (++spins >= 4096u) {
+                spins = 0;
+                sched_yield();
+            }
+        } while (__atomic_load_n(&s_lockline.v, __ATOMIC_RELAXED));
+    }
+}
+static inline void ll_g_unlock(void) { __atomic_store_n(&s_lockline.v, 0, __ATOMIC_RELEASE); }
+
+/* v00.34 (the PS5): SPU_LL_STRIPE=1, the lock-line lock as 64 stripes by line, as the Windows build has had since
+ * 2026-10-31 (the _MSC_VER branch above: what each stripe protects, the ascending order, the mode switch). The same
+ * algorithm with the compiler's atomics instead of the Interlocked intrinsics, and without SPU_LL_STATS (Win32 thread
+ * and QPC calls). The PS5 profile (v00.33, the heavy area): the one lock was ~1.9% of all samples, every take a cache
+ * miss (spu_coh_getllar_lock 1.14%, spu_lockline_lock_ea 0.35%, _range 0.22%, unlocks), the line moving between all
+ * six SPU threads and the PPU. The title sets SPU_LL_STRIPE=1 (ascension_defaults.cpp); SPU_LL_STRIPE=0: the one
+ * lock, as v00.26-v00.33 on the PS5. Needs SPU_COH_DENSE=1 (a title default too) and SPU_COH_LIVE off. */
+#ifndef SPU_LL_STRIPE_DEFAULT
+#define SPU_LL_STRIPE_DEFAULT 0
+#endif
+#define LL_NS 64u
+static struct { volatile int v; char pad[128 - sizeof(int)]; } s_ll_stripe[LL_NS] __attribute__((aligned(128)));
+volatile int g_spu_ll_mode = -1;   /* -1 not read yet, 0 the one lock, 1 stripes */
+static int spu_coh_dense_on(void);
+int spu_coh_live_on(void);
+static int ll_mode_allowed(void) { return spu_coh_dense_on() && !spu_coh_live_on(); }
+static int ll_mode_init(void)
+{
+    const char* e = getenv("SPU_LL_STRIPE");
+    int m = e ? (e[0] == '1') : SPU_LL_STRIPE_DEFAULT;
+    if (m && !ll_mode_allowed()) m = 0;
+    int expect = -1;
+    if (__atomic_compare_exchange_n(&g_spu_ll_mode, &expect, m, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+        fprintf(stderr, "[ll] lock-line lock: %s\n", m ? "64 stripes (SPU_LL_STRIPE=1)" : "one lock");
+    return g_spu_ll_mode;
+}
+static inline int ll_mode(void) { const int m = g_spu_ll_mode; return m >= 0 ? m : ll_mode_init(); }
+static inline unsigned ll_stripe_l7(uint32_t l7) { return (l7 * 2654435761u) >> 26; }
+static inline void ll_s_lock(unsigned i)
+{
+    volatile int* l = &s_ll_stripe[i].v;
+    unsigned spins = 0;
+    while (__atomic_exchange_n(l, 1, __ATOMIC_ACQUIRE)) {
+        do {
+            ll_cpu_pause();
+            if (++spins >= 4096u) { spins = 0; sched_yield(); }
+        } while (__atomic_load_n(l, __ATOMIC_RELAXED));
+    }
+}
+static inline int ll_s_trylock(unsigned i)
+{
+    return !__atomic_load_n(&s_ll_stripe[i].v, __ATOMIC_RELAXED) &&
+           !__atomic_exchange_n(&s_ll_stripe[i].v, 1, __ATOMIC_ACQUIRE);
+}
+static inline void ll_s_unlock(unsigned i) { __atomic_store_n(&s_ll_stripe[i].v, 0, __ATOMIC_RELEASE); }
+static inline void ll_set_lock(uint64_t set)   { for (; set; set &= set - 1) ll_s_lock((unsigned)__builtin_ctzll(set)); }
+static inline void ll_set_unlock(uint64_t set) { for (; set; set &= set - 1) ll_s_unlock((unsigned)__builtin_ctzll(set)); }
+/* The stripes of every line of [ea, ea + n), n >= 1; all of them for a span
+ * that wraps past 4 GB or has 64 lines or more. */
+/* v00.35: the loop over several lines out of line and not vectorised. clang vectorised it and hoisted its vector
+ * constants, a 32-byte stack realignment and their spills into ll_acquire's entry, which every lock take paid,
+ * single lines (PUTLLC, PUTLLUC, stwcx.) included (ll_acquire 0.82% of all samples in v00.34, ~0.2% of it that
+ * entry). The same set. */
+static __attribute__((noinline)) uint64_t ll_range_set_multi(uint32_t l0, uint32_t l1)
+{
+    uint64_t s = 0;
+#if defined(__clang__)
+#pragma clang loop vectorize(disable) interleave(disable)
+#endif
+    for (uint32_t l = l0; ; l++) { s |= 1ull << ll_stripe_l7(l); if (l == l1) break; }
+    return s;
+}
+static inline uint64_t ll_range_set(uint32_t ea, uint32_t n)
+{
+    const uint32_t l0 = ea >> 7, l1 = (uint32_t)(ea + (n ? n - 1u : 0u)) >> 7;
+    if (l1 == l0) return 1ull << ll_stripe_l7(l0);
+    if (l1 < l0 || l1 - l0 >= LL_NS) return ~0ull;
+    return ll_range_set_multi(l0, l1);
+}
+/* Take [ea, ea+n)'s stripes (all = every stripe) in the current mode; returns
+ * what is held: 0 = the one lock, else the stripe set. */
+static uint64_t ll_acquire(uint32_t ea, uint32_t n, int all, uintptr_t ra)
+{
+    for (;;) {
+        if (ll_mode() == 0) {
+            ll_g_lock(ra);
+            if (g_spu_ll_mode == 0) return 0;
+            ll_g_unlock();
+            continue;
+        }
+        const uint64_t set = all ? ~0ull : ll_range_set(ea, n);
+        ll_set_lock(set);
+        if (g_spu_ll_mode == 1) return set;
+        ll_set_unlock(set);
+    }
+}
+static inline void ll_release(uint64_t held) { if (!held) ll_g_unlock(); else ll_set_unlock(held); }
+
+void spu_lockline_lock(void)   { (void)ll_acquire(0, 1, 1, (uintptr_t)_ReturnAddress()); }
+void spu_lockline_unlock(void) { ll_release(g_spu_ll_mode == 1 ? ~0ull : 0); }
+void spu_lockline_lock_ea(uint32_t ea)   { (void)ll_acquire(ea, 1, 0, (uintptr_t)_ReturnAddress()); }
+void spu_lockline_unlock_ea(uint32_t ea) { ll_release(g_spu_ll_mode == 1 ? ll_range_set(ea, 1) : 0); }
+void spu_lockline_lock_range(uint32_t ea, uint32_t n)   { (void)ll_acquire(ea, n, 0, (uintptr_t)_ReturnAddress()); }
+void spu_lockline_unlock_range(uint32_t ea, uint32_t n) { ll_release(g_spu_ll_mode == 1 ? ll_range_set(ea, n) : 0); }
+void spu_coh_unlock_tok(uint64_t held) { ll_release(held); }
+int  spu_ll_striped(void) { return ll_mode(); }
+/* SPU_LL_AB: switch modes; holds the one lock and every stripe meanwhile. */
+void spu_ll_set_mode(int m)
+{
+    m = m ? 1 : 0;
+    if (ll_mode() == m || (m && !ll_mode_allowed())) return;
+    ll_g_lock(0);
+    for (unsigned i = 0; i < LL_NS; i++) ll_s_lock(i);
+    __atomic_store_n(&g_spu_ll_mode, m, __ATOMIC_SEQ_CST);
+    for (unsigned i = 0; i < LL_NS; i++) ll_s_unlock(i);
+    ll_g_unlock();
+}
+/* Registration (stripes): every stripe must be held. A debug check, as the
+ * registration path is rare. */
+static int ll_all_held(void)
+{
+    if (g_spu_ll_mode != 1) return 1;
+    for (unsigned i = 0; i < LL_NS; i++) if (!__atomic_load_n(&s_ll_stripe[i].v, __ATOMIC_RELAXED)) return 0;
+    return 1;
+}
 #endif
 
 /* ===========================================================================
@@ -621,7 +752,7 @@ static spu_coh_entry* spu_coh_find(const spu_context* ctx)
  * its row or registers it, so what is read here stays true until it acts. */
 uint64_t spu_coh_getllar_lock(spu_context* ctx, uint32_t ea)
 {
-#if defined(_MSC_VER)
+    /* v00.34: the stripes on every host (the PS5 took the one lock here before). */
     const uintptr_t ra = (uintptr_t)_ReturnAddress();
     for (;;) {
         if (ll_mode() == 0) {
@@ -657,11 +788,6 @@ uint64_t spu_coh_getllar_lock(spu_context* ctx, uint32_t ea)
         ll_s_unlock(sb);
         ll_s_unlock(sa);
     }
-#else
-    (void)ctx; (void)ea;
-    spu_lockline_lock();
-    return 0;
-#endif
 }
 
 /* Out of the list and its hash chain, and freed. */
@@ -984,9 +1110,9 @@ void spu_coh_event_ack(spu_context* ctx, uint32_t v)
         ll_g_unlock();
     }
 #else
-    spu_lockline_lock();
-    ctx->event_status &= ~v;
-    spu_lockline_unlock();
+    /* v00.26: an atomic AND, no lock: every other thread sets the LR bit with an atomic OR (spu_coh_notify_write,
+     * _except), and this context's own thread never acks while it sets its other bits. */
+    __atomic_fetch_and(&ctx->event_status, ~v, __ATOMIC_SEQ_CST);
 #endif
 }
 

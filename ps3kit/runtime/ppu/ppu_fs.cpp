@@ -437,6 +437,15 @@ static inline void fs_mark_written(uint32_t buf, uint64_t len)
     if (on) fs_prefault(buf, len);
 }
 
+/* LD_TEX_WATCH (ps4_vm.c): a read the kernel does into guest memory, bracketed so that no page of it is
+ * write-protected (armed for the texture checks) while the kernel writes it, and so that it counts as written. */
+#if defined(__ORBIS__)
+extern "C" void ps4_vm_watch_io(uint32_t addr, uint64_t size, int begin);
+#define FS_WATCH_IO(addr, size, begin) ps4_vm_watch_io((addr), (size), (begin))
+#else
+#define FS_WATCH_IO(addr, size, begin) ((void)0)
+#endif
+
 /* When the game last read a file (ps3_qpc_us), for the loading-screen turbo
  * (rsx_live_draw.c, LD_TURBO_LOAD). */
 extern "C" { volatile unsigned long long g_ps3_last_fs_read_us; }
@@ -455,14 +464,16 @@ static void cellFsRead(ppu_context* ctx)
     uint64_t raw_nbytes = ctx->gpr[5];
     if (ppu_vm_size && (uint64_t)buf + nbytes > ppu_vm_size) nbytes = ppu_vm_size - buf;
     const unsigned long long rt0 = ps3_qpc_us();   /* LD_LOAD_STATS */
+    FS_WATCH_IO(buf, nbytes, 1);
     fs_prefault(buf, nbytes);
     long fpos_before;
     size_t n;
     { std::lock_guard<std::mutex> lk(g_fd_lock[fd]);   /* position + read as one step */
-      if (!g_files[fd]) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
+      if (!g_files[fd]) { FS_WATCH_IO(buf, nbytes, 0); ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
       fpos_before = ftell(g_files[fd]);
       n = fread(vm_base + buf, 1, (size_t)nbytes, g_files[fd]); }   /* raw bytes, no swap */
     fs_mark_written(buf, n);
+    FS_WATCH_IO(buf, nbytes, 0);
     { const long long rdt = (long long)(ps3_qpc_us() - rt0);
       const unsigned tid = (unsigned)ctx->thread_id;
       __atomic_fetch_add(&g_fsr_calls, 1, __ATOMIC_RELAXED);
@@ -932,6 +943,7 @@ static void cellFsAioRead(ppu_context* ctx)
     int32_t err = CELL_FS_ENOENT;
     if (fd >= 0 && fd < FS_MAX && g_files[fd]) {
         if (ppu_vm_size && (uint64_t)buf + size > ppu_vm_size) size = ppu_vm_size - buf;
+        FS_WATCH_IO(buf, size, 1);
         fs_prefault(buf, size);
         /* AIO reads are absolute: they must not move the fd's own position,
          * and the guest interleaves them across threads with plain reads on
@@ -946,6 +958,7 @@ static void cellFsAioRead(ppu_context* ctx)
               err = CELL_OK;
           } }
         fs_mark_written(buf, n);
+        FS_WATCH_IO(buf, size, 0);
     }
     { static std::atomic<int> said{0};
       if (getenv("PS3_FSLOG") || said++ < 2)

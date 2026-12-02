@@ -685,8 +685,24 @@ static inline BOOL InitOnceExecuteOnce(PINIT_ONCE once, PINIT_ONCE_FN fn,
 /* ---------------------------------------------------------------------------
  * Timing
  * -----------------------------------------------------------------------*/
+#if defined(__PROSPERO__)
+/* PS5: clock_gettime is a system call on the console, and this clock is read hundreds of thousands of times a
+ * second (QueryPerformanceCounter, GetTickCount, the SPU decrementer, the PPU timebase, every spin loop). The TSC
+ * is invariant and readable in user space: ps3__tsc_mult = ns per TSC tick in 32.32 fixed point, 0 = clock_gettime
+ * (before win32_compat.c's constructor calibrates it, or PS5_FAST_CLOCK=0). Same origin as CLOCK_MONOTONIC. No
+ * kernel deadline is made from it: those are CLOCK_REALTIME (ps3__deadline_ms) or win32_compat.c's own mono_ns. */
+extern unsigned long long ps3__tsc_mult, ps3__tsc_base, ps3__tsc_ns_base;
+void ps3_fast_clock_set(int on);
+void ps3_fast_clock_report(char* out, size_t size);
+#endif
 static inline unsigned long long ps3__mono_ns(void)
 {
+#if defined(__PROSPERO__)
+    const unsigned long long m = __atomic_load_n(&ps3__tsc_mult, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(m != 0, 1))
+        return ps3__tsc_ns_base +
+               (unsigned long long)(((unsigned __int128)(__builtin_ia32_rdtsc() - ps3__tsc_base) * m) >> 32);
+#endif
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (unsigned long long)ts.tv_sec * 1000000000ull + (unsigned long long)ts.tv_nsec;

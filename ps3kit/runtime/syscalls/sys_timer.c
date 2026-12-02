@@ -71,6 +71,10 @@ uint64_t ppu_timebase_now(void)
     uint64_t d = (uint64_t)(now.QuadPart - t0);
     uint64_t q = (uint64_t)s_qpc_freq.QuadPart;
     return (d / q) * PS3_TIMEBASE_FREQ + (d % q) * PS3_TIMEBASE_FREQ / q;
+#elif defined(__PROSPERO__)
+    /* the TSC (win32_compat.h ps3__mono_ns): clock_gettime is a system call on the PS5 */
+    const uint64_t ns = ps3__mono_ns();
+    return (ns / 1000000000ull) * PS3_TIMEBASE_FREQ + (ns % 1000000000ull) * PS3_TIMEBASE_FREQ / 1000000000ull;
 #else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
